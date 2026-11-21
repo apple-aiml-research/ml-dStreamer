@@ -1,0 +1,49 @@
+#
+# For licensing see accompanying LICENSE file.
+# Copyright (C) 2026 Apple Inc. All Rights Reserved.
+#
+
+# Coding benchmark on a single GPU: the bare-format coding adapter, matched-K field.
+#
+#   PYTHONPATH=. <venv>/bin/python scripts/run_benchmark_suite.py \
+#       suites/coding_qwen3_4b.yaml --dry-run
+#
+# The coding checkpoint is a BARE state dict (no training config, no step); the converter derives
+# every field from the weights + defaults (window_size 4, n_mask 4, depth map [0,4,8,12,16,20,
+# 24,28] -- the trained stride). This suite runs the full mbpp test split on it, on one GPU.
+#
+# mbpp-500 (the full test split, no repeats) at batch 64 is ~7.8 waves, enough to keep the
+# batch full. max_tokens 4096 with a 6144 engine window covers the <think> block the coding
+# adapter emits.
+name: coding_qwen3_4b
+
+defaults:
+  target: Qwen/Qwen3-4B
+  adapter: <path/to/dstreamer-qwen3-4b-coding-adapter.pt>
+  draft_dir: /tmp/dstreamer-coding4-draft
+  repeats: 2
+  dataset: mbpp
+  n_prompts: 500           # the full test split, no repeats -> 7.8 waves at batch 64
+  max_tokens: 4096
+  max_model_len: 6144      # max_tokens + the coding prompt + the <think> block
+  batch_sizes: "64"
+  thinking: true           # the coding adapter trained with <think> blocks
+  profile: true            # times BOTH drafts; without it one arm has to be inferred
+
+runs:
+  # All four arms on identical prompts, one concurrency. dflash_spec 3 = block 4, gamma-matched
+  # to our K=4, so tok/iter is comparable; EAGLE-3 at its 3-deep window.
+  - name: coding_mbpp_b64_four_way
+    arms: baseline dstreamer dflash eagle3
+    dflash_spec: 3
+    eagle: AngelSlim/Qwen3-4B_eagle3
+    eagle_spec: 3
+
+  # DFlash at its shipped b16 too, so the ranking shows both its blocks. Re-measures dStreamer
+  # once per block as a reproducibility check.
+  - name: coding_mbpp_b64_blocks
+    kind: block_sweep
+    dflash_spec: null
+    eagle: null
+    eagle_spec: null
+    blocks: "4 16"

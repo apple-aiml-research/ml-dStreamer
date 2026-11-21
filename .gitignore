@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+
+# Benchmark results are outputs, not source.
+results/
+
+# Local environments, a vLLM checkout cloned into the repo, run outputs.
+.venv*/
+/vllm/
+vllm-port/vllm-src/
+wandb/
+mlx_demo/
+checkpoints/

@@ -1,0 +1,49 @@
+#
+# For licensing see accompanying LICENSE file.
+# Copyright (C) 2026 Apple Inc. All Rights Reserved.
+#
+
+# GSM8K test, in full, at batch 64: dStreamer vs DFlash vs EAGLE-3.
+#
+#   PYTHONPATH=. <venv>/bin/python scripts/run_benchmark_suite.py \
+#       suites/gsm8k_full.yaml --dry-run
+#
+# WHY THE WHOLE TEST SPLIT
+# datasets_bench takes rows in order, so a prefix inherits any ordering the split has. 1319
+# prompts is the entire test set, and at batch 64 it is 20.6 waves, far above the ~3 the
+# harness wants to keep the batch full.
+#
+# max_tokens 512 is gsm8k's own default_max_new.
+name: gsm8k_full
+
+defaults:
+  target: Qwen/Qwen3-4B
+  adapter: <path/to/dstreamer-qwen3-4b-adapter.pt>
+  draft_dir: /tmp/dstreamer-qwen3-4b-draft
+  repeats: 3
+  dataset: gsm8k
+  n_prompts: 1319          # the entire test split
+  max_tokens: 512
+  batch_sizes: "64"
+  profile: true            # times BOTH drafts; without it one arm has to be inferred
+
+runs:
+  # All four arms on identical prompts, one concurrency.
+  - name: gsm8k_b64_four_way
+    arms: baseline dstreamer dflash eagle3
+    dflash_spec: 3         # gamma-matched to our K=4
+    eagle: AngelSlim/Qwen3-4B_eagle3
+    eagle_spec: 3          # depth 3, i.e. the same window
+
+  # DFlash at its own best block, so the comparison is against a TUNED baseline rather than
+  # only against b4. Block size is a free inference-time choice for DFlash; ours is fixed by
+  # the trained adapter and cannot be swept, so sweeping theirs is the generous comparison.
+  # This also re-measures dStreamer once per block, as a reproducibility check.
+  - name: gsm8k_b64_blocks
+    kind: block_sweep
+    # null clears defaults this kind cannot take: the sweep sets --dflash-spec itself, once
+    # per block, and it hardcodes its own three arms so EAGLE-3 cannot join a block sweep.
+    dflash_spec: null
+    eagle: null
+    eagle_spec: null
+    blocks: "4 16"

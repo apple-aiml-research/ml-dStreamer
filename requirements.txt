@@ -1,0 +1,9 @@
+# PyTorch code: adapter training, reference inference, base-policy RLVR.
+# The vLLM port and the MLX port have their own environments (see their READMEs).
+torch>=2.5          # FSDP2 (torch.distributed._composable.fsdp)
+transformers==4.51.0
+datasets
+math-verify[antlr4_13_2]   # MATH-500 answer checking
+# optional
+wandb
+matplotlib          # training/rlvr/tools/plot_ar_vs_dstreamer.py

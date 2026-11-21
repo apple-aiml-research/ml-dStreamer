@@ -1,0 +1,237 @@
+<!doctype html>
+<!--
+For licensing see accompanying LICENSE file.
+Copyright (C) 2026 Apple Inc. All Rights Reserved.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DStreamer: Faster RLVR rollouts with a diffusion drafter that keeps up with the policy</title>
+<meta name="description" content="How DStreamer uses diffusion-based initialization and acceptance-aligned RL to improve speculative decoding for LLM serving and online RLVR.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="hero wrap">
+  <div class="kicker">Research</div>
+  <h1>DStreamer: Faster RLVR rollouts with a diffusion drafter<br>that keeps up with the policy</h1>
+  <p class="sub">Speculative decoding verifies several proposed tokens in one target-model pass. But a parallel
+    drafter can predict individual tokens well without producing a sequence the target accepts.
+    DStreamer combines diffusion-based initialization with acceptance-aligned reinforcement learning
+    to improve accepted-prefix length. DStreamer++ adapts the drafter as the target policy changes during RLVR.</p>
+  <div class="stats">
+    <div class="stat"><b data-count="2.15" data-suffix="×">0×</b><span>end-to-end RLVR speedup vs. autoregressive (Qwen3-14B)</span></div>
+    <div class="stat"><b data-count="53" data-suffix="%">0%</b><span>GPU-hours saved at comparable final accuracy</span></div>
+    <div class="stat"><b data-count="3.8" data-suffix="×">0×</b><span>reported serving throughput vs. autoregressive</span></div>
+    <div class="stat"><b data-count="0" data-suffix=" GiB">0 GiB</b><span>additional KV cache for the drafter</span></div>
+  </div>
+</header>
+
+<section class="wrap reveal" id="online">
+  <div class="prose">
+    <h2>As the target policy changes, the drafter must adapt</h2>
+    <p>RL with verifiable rewards (RLVR) repeatedly generates responses from the current policy.
+      These rollouts can be expensive. As the target policy is updated, a fixed drafter (trained once, before RL) may become
+      less aligned with it, reducing speculative acceptance and throughput.
+      <b>DStreamer++</b>
+      keeps training its single-pass <b>diffusion drafter</b> during RLVR with
+      <b>acceptance-aligned online RL</b>: the same objective that trains it before RL, applied to the
+      rollouts the policy is already generating, so the drafter tracks the changing policy. Lossless verification still preserves the target policy's output distribution.</p>
+    <p>Explore how acceptance, rollout speed, and training reward change across RLVR steps.</p>
+  </div>
+  <div class="card">
+    <div class="controls">
+      <button id="onPlay" class="primary">Play</button>
+      <span class="dim" id="onStep">step 0</span>
+    </div>
+    <div class="grid2">
+      <div>
+        <h3>How a frozen drafter falls behind the target</h3>
+        <div class="legend"><span><i style="background:#e6edf3"></i>current policy</span>
+          <span><i style="background:var(--frozen)"></i>frozen drafter</span>
+          <span><i style="background:var(--online)"></i>DStreamer++ drafter</span></div>
+        <div id="driftViz"></div>
+      </div>
+      <div>
+        <h3>Tokens produced per verification step</h3>
+        <div id="prefixViz"></div>
+      </div>
+    </div>
+    <div class="grid3" style="margin-top:16px">
+      <div><h3>Tokens per step</h3><div class="chart" id="onTps"></div></div>
+      <div><h3>Rollout speedup vs. autoregressive</h3><div class="chart" id="onSpd"></div></div>
+      <div><h3>Training reward</h3><div class="chart" id="onRew"></div></div>
+    </div>
+    <div class="legend" style="margin-top:8px"><span><i style="background:var(--ar)"></i>autoregressive</span>
+      <span><i style="background:var(--sd)"></i>speculative decoding</span>
+      <span><i style="background:var(--frozen)"></i>DStreamer (frozen)</span>
+      <span><i style="background:var(--online)"></i>DStreamer++ (online)</span></div>
+    <div class="readout" id="onRead"></div>
+    <p class="note" id="onTitle"></p>
+  </div>
+</section>
+
+<section class="wrap reveal" id="method">
+  <div class="prose">
+    <h2 style="font-size:36px">How it works</h2>
+    <p>Both results rest on a drafter the target accepts in the first place. Three ideas get us there:
+      why parallel drafts fail, how diffusion training and distillation prepare the drafter, and how
+      acceptance-aligned RL trains it on the drafts the verifier keeps.</p>
+  </div>
+  <div class="prose">
+    <div class="kicker">The challenge</div>
+    <h2>Good token predictions can still make bad drafts</h2>
+    <p>When draft positions are predicted in parallel, a later prediction is not conditioned on the
+      <em>sampled</em> tokens at earlier positions. The target model, however, verifies the proposal
+      autoregressively. A drafter can therefore learn good per-position predictions while missing
+      dependencies across positions.</p>
+    <p>For example, suppose the only possible continuations are <b>San Francisco</b> and <b>New York</b>,
+      each with probability 50%. Independent predictions can match the correct distribution at each
+      position but still produce <b>San York</b> or <b>New Francisco</b> half the time. This is the
+      <b>joint–marginal mismatch</b>: accurate token marginals do not guarantee a coherent joint sequence.</p>
+  </div>
+  <div class="card">
+    <div class="controls">
+      <div class="seg" id="gapMode"><button data-m="tw" class="on">independent token-wise parallel drafting</button><button data-m="rl">acceptance-aligned parallel drafting</button></div>
+      <button id="gapOnce" class="primary">Draft once</button><button id="gapMany">Draft 20×</button><button id="gapClear">Clear</button>
+    </div>
+    <div class="reelrow">
+      <div class="reellabel"><b>Target model</b><span>one word at a time</span></div>
+      <div class="reel" id="rT1">San</div><div class="reelarrow">sees it →</div><div class="reel" id="rT2">Francisco</div>
+      <div class="verdict acc" id="vT">always a real city</div>
+    </div>
+    <div class="reelrow">
+      <div class="reellabel"><b>Parallel drafter</b><span>both slots at once, blind to each other</span></div>
+      <div class="reel" id="rD1">?</div><div class="reelarrow">⫶</div><div class="reel" id="rD2">?</div>
+      <div class="verdict" id="vD"></div>
+    </div>
+    <div style="margin-top:16px">
+      <div id="gapDrafts" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px"></div>
+    </div>
+    <p class="takeaway">Per-position accuracy is not the same as accepted-prefix length. Verification depends on whether
+      the proposed tokens form a valid sequence, not just whether each token looks plausible on its own.</p>
+  </div>
+
+  <div class="prose" style="margin-top:44px">
+    <div class="kicker">Stage 1 · Diffusion-based initialization</div>
+    <h2>Learn from multi-step diffusion, draft in one pass</h2>
+    <p>Iterative denoising can refine a token block over several passes, using tokens revealed in
+      earlier passes to improve later predictions. This can produce more consistent proposals, but
+      each extra pass also increases drafting latency. DStreamer uses diffusion-based training and
+      consistency distillation to improve block predictions while keeping inference to a single pass.</p>
+  </div>
+  <div class="card">
+    <div class="controls"><div class="seg" id="dfMode"><button data-m="ce">1 pass, token-wise</button><button data-m="multi">3 diffusion passes</button><button data-m="distill" class="on">1 pass, distilled</button></div>
+      <button id="dfPlay">Replay</button></div>
+    <div id="dfViz"></div>
+    <div class="readout" id="dfRead" style="grid-template-columns:repeat(3,1fr)"></div>
+    <p class="note">This animation uses illustrative numbers. See Fig. 3 in the paper for measured accepted length and end-to-end throughput.</p>
+  </div>
+  <div class="prose">
+    <p>In <b>consistency distillation</b>, the drafter sees two masked versions of the same token block:
+      one with less context revealed and another with more. It learns to make predictions from the
+      more-masked view consistent with those from the less-masked view. The goal is to retain the
+      benefit of iterative refinement without running multiple drafting passes at inference.</p>
+  </div>
+  <div class="card"><div id="cdViz"></div></div>
+
+  <div class="prose" style="margin-top:44px">
+    <div class="kicker">Stage 2 · Acceptance-aligned RL</div>
+    <h2>Reinforcement learning on the drafts the verifier accepts</h2>
+    <p>Consistency distillation improves the starting drafter, but token-wise training does not
+      directly optimize how many proposed tokens survive verification. For each context, we generate
+      a greedy proposal and several sampled proposals. A frozen target model supplies two signals:
+      a <b>hard reward</b> for the accepted prefix and a <b>soft reward</b> based on target-model token
+      probabilities along the proposed path. Group-relative RL favors higher-reward proposals.</p>
+  </div>
+  <div class="card">
+    <div class="steps" id="simSteps">
+      <button data-step="0">1 · Sample paths</button>
+      <button data-step="1">2 · Verify</button>
+      <button data-step="2">3 · Reward</button>
+      <button data-step="3">4 · Update</button>
+      <button id="simAuto" class="primary">Train ×40</button>
+      <button id="simReset">Reset</button>
+      <label class="slider">toy reward: target likelihood ↔ accepted prefix
+        <input id="simW" type="range" min="0" max="1" step="0.05" value="0.5"><span id="simWv" class="mono">0.50</span></label>
+    </div>
+    <div class="explain" id="simExplain"></div>
+    <div class="sim" style="margin-top:14px">
+      <div>
+        <div class="ctx">Context: <span class="mono">"The Golden Gate Bridge is in"</span>
+          · target continuation <span class="mono" id="simTarget"></span></div>
+        <div class="paths" id="simPaths"></div>
+        <div class="note mono" style="margin-top:10px">Illustrative reward mixture: λ · Σ γ<sup>i−1</sup> ∏ I<sub>j</sub> + (1 − λ) · Σ log p<sub>target</sub>(a<sub>i</sub> | context, a<sub>&lt;i</sub>),
+          then normalized within the group</div>
+      </div>
+      <div>
+        <h3>Drafter's guesses per slot</h3>
+        <div id="simSlots"></div>
+      </div>
+    </div>
+    <div style="margin-top:18px">
+      <div class="controls"><h3 style="margin:0">Accepted tokens per draft over training</h3><span class="dim" id="simAt" style="font-size:13px"></span></div>
+      <div class="legend"><span><i style="background:var(--online)"></i>accepted tokens of the sampled drafts at each step (smoothed)</span></div>
+      <div class="chart" id="simCurve"></div>
+    </div>
+    <p class="note">Illustrative toy simulation of the training logic. See the paper for the full reward definition and RL objective.</p>
+  </div>
+  <div class="prose">
+    <p>In the reported model experiments, acceptance-aligned RL improves mean accepted length over
+      continued token-wise training from the same distilled initialization. We also measure how
+      often a draft survives to each position, showing where the acceptance gains occur.</p>
+  </div>
+  <div class="card">
+    <div class="grid2">
+      <div><h3>Accepted tokens per draft after training (paper, Fig. 4)</h3><div id="tauBars"></div></div>
+      <div><h3>Acceptance by draft position (GSM8K)</h3><div id="survBars"></div></div>
+    </div>
+  </div>
+  </section>
+
+<section class="wrap reveal" id="compute">
+  <div class="prose">
+    <div class="kicker">End-to-end RLVR</div>
+    <h2>Reach comparable accuracy with fewer GPU-hours</h2>
+    <p>In the reported Qwen3-14B RLVR experiment (500 training steps on eight GPUs), we compare
+      task accuracy against total GPU-hours, not just training steps. DStreamer++ reduces rollout
+      cost and reaches comparable final accuracy using substantially less compute than autoregressive
+      generation under this setup.</p>
+  </div>
+  <div class="card">
+    <div class="controls">
+      <div class="seg" id="cmpBench"></div>
+      <button id="cmpPlay" class="primary">Play</button>
+    </div>
+    <div class="chart" id="cmpChart"></div>
+    <div class="readout" id="cmpRead"></div>
+  </div>
+  </section>
+
+<section class="wrap reveal" id="serving">
+  <div class="prose">
+    <div class="kicker">Also for serving</div>
+    <h2>Faster serving, no draft KV cache</h2>
+    <p>The same drafter speeds up ordinary inference. Under vLLM continuous batching it reaches up to
+      3.8× the aggregate throughput of autoregressive decoding, and because it reads the target's own
+      KV cache, it needs no draft KV memory.</p>
+  </div>
+  <img style="width:100%;border-radius:12px;border:1px solid var(--line);display:block;margin-top:8px" src="assets/demo.gif" alt="Recorded comparison of autoregressive decoding, EAGLE-3, DFlash, and DStreamer on 256 concurrent requests">
+  <p class="note">256 concurrent Qwen3-4B requests in vLLM; timings are from recorded runs. Performance figures reflect the reported experimental setups.</p>
+</section>
+
+<footer class="wrap">
+  <h3 style="color:var(--fg)">Run the implementation</h3>
+  <pre class="cmd">git clone https://github.com/apple-aiml-research/ml-dStreamer
+cd ml-dStreamer
+bash vllm-port/setup.sh
+bash vllm-port/scripts/run_dstreamer_vllm.sh --adapter &lt;adapter.pt&gt;</pre>
+  <p>Code: <a href="https://github.com/apple-aiml-research/ml-dStreamer">github.com/apple-aiml-research/ml-dStreamer</a>
+    · Paper: <em>DStreamer: Acceptance-Aligned Diffusion Streaming for High-Throughput Serving and Online RLVR</em></p>
+</footer>
+
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

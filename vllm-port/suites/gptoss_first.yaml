@@ -1,0 +1,100 @@
+#
+# For licensing see accompanying LICENSE file.
+# Copyright (C) 2026 Apple Inc. All Rights Reserved.
+#
+
+# gpt-oss-20b dStreamer acceptance smoke: no-speculation baseline vs dStreamer at K=4.
+#
+#   PYTHONPATH=. <venv>/bin/python scripts/run_benchmark_suite.py \
+#       suites/gptoss_first.yaml --dry-run
+#
+# TWO ARMS: THIS RUN IS AN ACCEPTANCE SMOKE, NOT THE COMPARISON.
+# Published gpt-oss drafts exist -- z-lab/gpt-oss-20b-DFlash (8 layers, block 8 ->
+# num_speculative_tokens 7) and amazon/GPT-OSS-20B-P-EAGLE (4 layers, parallel_drafting) -- so
+# a three- or four-way ladder is possible. Both hold their own draft KV, where dStreamer holds
+# none. P-EAGLE additionally needs vLLM's hybrid-attention KV-cache-grouping fix or it dies in
+# validate_same_kv_cache_group; see its model card.
+#
+# This file stays two-armed on purpose: its job is to establish that OUR adapter drafts
+# correctly at all, and adding arms to a run whose own arm is unverified would just make the
+# table harder to read.
+#
+# WHAT THIS RUN VALIDATES: ACCEPTANCE, not throughput -- and with an undertrained adapter it
+# can only FALSIFY the port, not confirm it, because a low tau no longer separates a port bug
+# from a training deficit. What still discriminates:
+#     tau ~1.00-1.10  chance -- the adapter contributes nothing, THE PORT IS BROKEN
+#     tau  >1.2       its weights are being read and used; tau then reports training progress
+#     losslessness    must hold either way; it does not depend on training at all
+# The number to compare against is the acc_len the TRAINER reported at this checkpoint, since
+# that is computed on the same weights through the eager path.
+#
+# If tau looks wrong, rule out the TARGET before touching the adapter: a backend that silently
+# drops gpt-oss's attention sinks produces a subtly wrong target, which looks exactly like an
+# undertrained adapter, so the two are easy to conflate. That failure degrades output
+# QUALITY, so its detector is acc%, not acceptance; a direct check is to compare the
+# backend's attention output against a reference that applies the sinks explicitly (vllm_port/tests/test_gptoss_sink_merge.py pins the math).
+#
+# PROMPTS ARE SERVED PRE-RENDERED, NEVER RENDERED HERE.
+# gpt-oss's harmony template writes "Current date: <today>" into the system block from
+# strftime_now(), with no kwarg to control it, and "Reasoning: <effort>" defaults to medium
+# where this adapter trained at low. Both sit at the very front of the prefix the drafter
+# conditions on, so rendering at run time would make every job's prefix differ by the day it
+# ran -- silently, since nothing but the acceptance number would change.
+#
+# A pre-rendered prompt file already carries rendered_prompt with the date and effort baked in.
+# Check it against the training prefix before trusting any tau:
+#     python scripts/render_gptoss_prompts.py --self-test --reference <path/to/eval_prompts.jsonl>
+#
+# acc% WILL REPORT UNAVAILABLE, and that is correct: this set carries the prompts and the
+# target's own completion but NO GROUND TRUTH. Judge on tok/iter and on agreement with the
+# baseline arm run in the same job. Do NOT diff against the `completion` field as a
+# losslessness oracle -- it came from a different stack, and token-identity against a
+# separately-run baseline is not a valid claim on this MoE (routing changes GEMM shapes, so
+# bf16 near-ties resolve differently and both answers are correct).
+name: gptoss_first
+
+defaults:
+  target: openai/gpt-oss-20b
+  # If this adapter is undertrained, read tau as described above and compare it against the
+  # acc_len the TRAINER reported at this checkpoint.
+  adapter: <path/to/dstreamer-gpt-oss-20b-adapter.pt>
+  draft_dir: /tmp/dstreamer-gptoss-draft
+  # The acceptance eval set, servable AS-IS: it already carries rendered_prompt with the
+  # training date and "Reasoning: low" baked in, so nothing re-renders and the date cannot
+  # drift. Check it with render_gptoss_prompts.py --self-test.
+  prompts: <path/to/eval_prompts.jsonl>
+  repeats: 3
+  dataset: gptoss_eval     # a LABEL only; the prompts come from the file
+  # The WHOLE eval set. At batch 8 that is 4 waves, which keeps the batch full; asking for
+  # more would only cycle the same prompts.
+  n_prompts: 32
+  # Truncates the longest completions -- an acceptable trade for an acceptance smoke. A full
+  # run should raise it (and max_model_len to match) so nothing is truncated.
+  max_tokens: 1024
+  # Longest prompt + max_tokens fits in the 2048 default. Set explicitly so that raising
+  # max_tokens later cannot silently start clipping.
+  max_model_len: 2048
+  # Fraction of GPU memory for weights + KV pool; the rest of an 80 GB card is headroom.
+  gpu_mem_util: 0.85
+  # BATCH 8, not 64: 32 rows cannot fill a batch of 64, and this run checks ACCEPTANCE, not
+  # throughput. A throughput ladder needs a far larger prompt set -- render one with
+  # scripts/render_gptoss_prompts.py.
+  batch_sizes: "8"
+  profile: true            # times the draft; without it the overhead has to be inferred
+
+runs:
+  - name: gptoss_b8_two_way
+    arms: baseline dstreamer
+    # num_speculative_tokens = n_mask - 1 = 3, from the trained window (n_mask 4, K 4). The
+    # proposer asserts this against the draft config, so a mismatch fails at startup rather
+    # than quietly drafting a different width than was trained.
+    num_spec: 3
+
+  # EAGER, as a second run and not instead of the first. Acceptance under FULL cudagraph
+  # capture should agree with eager; running only the captured arm would leave a capture bug
+  # indistinguishable from an adapter bug -- both present as low acceptance.
+  - name: gptoss_b8_eager
+    arms: baseline dstreamer
+    num_spec: 3
+    eager: true
+    repeats: 1             # eager is slow and this run is a correctness check, not a timing

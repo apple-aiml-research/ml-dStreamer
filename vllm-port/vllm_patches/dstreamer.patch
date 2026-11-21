@@ -1,0 +1,4127 @@
+dStreamer: speculative drafting from the target's own KV
+ cache
+
+dStreamer's adapter is a small stack of decoder layers that cross-attend into the
+target's KV cache at fixed depths and draft n_mask-1 tokens in one forward. The
+target verifies them in its normal forward, so output is unchanged.
+
+Adds:
+  - speculative method "dstreamer" (vllm/config/speculative.py), proposer
+    (vllm/v1/spec_decode/dstreamer.py) and a V2 model-runner speculator
+    (vllm/v1/worker/gpu/spec_decode/dstreamer/);
+  - adapter models for Qwen3 and gpt-oss (vllm/model_executor/models/
+    {qwen3,gptoss}_dstreamer.py), with the adapter attention split into a paged
+    read of the target region plus a local MASK block, merged by LSE, behind one
+    opaque custom op so the rest of the adapter compiles with cudagraphs;
+  - an opt-in local window on the adapter's context read (env DS_DRAFT_WINDOW,
+    0 = full context);
+  - tests under tests/v1/spec_decode/test_dstreamer*.py.
+---
+ tests/v1/spec_decode/test_dstreamer.py             | 542 +++++++++++++
+ tests/v1/spec_decode/test_dstreamer_config.py      | 260 ++++++
+ vllm/config/compilation.py                         |   7 +
+ vllm/config/speculative.py                         |  34 +-
+ vllm/config/vllm.py                                |  46 +-
+ vllm/model_executor/models/gptoss_dstreamer.py     | 613 ++++++++++++++
+ vllm/model_executor/models/qwen3_dstreamer.py      | 901 +++++++++++++++++++++
+ vllm/model_executor/models/registry.py             |   9 +
+ vllm/v1/spec_decode/dstreamer.py                   | 475 +++++++++++
+ vllm/v1/worker/gpu/spec_decode/__init__.py         |   6 +
+ .../v1/worker/gpu/spec_decode/dflash/speculator.py |  98 +++
+ .../worker/gpu/spec_decode/dstreamer/__init__.py   |   2 +
+ .../worker/gpu/spec_decode/dstreamer/speculator.py | 788 ++++++++++++++++++
+ vllm/v1/worker/gpu_model_runner.py                 |  30 +-
+ 14 files changed, 3805 insertions(+), 6 deletions(-)
+
+diff --git a/tests/v1/spec_decode/test_dstreamer.py b/tests/v1/spec_decode/test_dstreamer.py
+new file mode 100644
+index 0000000..43d00cf
+--- /dev/null
++++ b/tests/v1/spec_decode/test_dstreamer.py
+@@ -0,0 +1,542 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
++"""dStreamer adapter attention over a simulated paged KV cache.
++
++The adapter reads the *target's* paged KV, so the pieces that can be wrong without
++raising are the paged gather and the log-sum-exp merge. Both are checked here against
++a dense reference on CPU, with a simulated block table and ragged sequence lengths.
++
++Run: python -m unittest tests/v1/spec_decode/test_dstreamer.py -v
++"""
++
++import sys
++import types
++import unittest
++from unittest import mock
++
++import torch
++
++from vllm.model_executor.models.qwen3_dstreamer import (
++    _acc_dtype,
++    _local_attend,
++    _merge_lse,
++    _paged_attend,
++    _paged_attend_reference,
++    default_depth_map,
++)
++
++BLOCK_SIZE = 16
++N_MASK = 4
++HEAD_DIM = 32
++
++
++class _FakeMetadata:
++    """The fields the adapter's paged path reads.
++
++    num_actual_tokens defaults to None so the existing unpadded tests are unchanged; the
++    padded-buffer test sets it, which is the cudagraph condition.
++    """
++
++    def __init__(self, block_table, seq_lens, max_seq_len, num_actual_tokens=None,
++                 query_start_loc=None):
++        self.block_table = block_table
++        self.seq_lens = seq_lens
++        self.max_seq_len = max_seq_len
++        self.query_start_loc = query_start_loc
++        if num_actual_tokens is not None:
++            self.num_actual_tokens = num_actual_tokens
++
++
++def _make_paged_cache(seq_lens, num_kv_heads, dtype=torch.float64):
++    """Scatter dense per-request K/V into a paged cache; return cache + metadata.
++
++    Blocks are handed out non-contiguously and in a shuffled order so a gather that
++    ignores the block table cannot pass by accident.
++    """
++    n_req = len(seq_lens)
++    blocks_per = [(s + BLOCK_SIZE - 1) // BLOCK_SIZE for s in seq_lens]
++    total_blocks = sum(blocks_per) + 3  # a few unused blocks, deliberately
++    key_cache = torch.zeros(
++        total_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM, dtype=dtype
++    )
++    value_cache = torch.zeros_like(key_cache)
++
++    g = torch.Generator().manual_seed(1234)
++    order = torch.randperm(total_blocks, generator=g).tolist()
++    block_table = torch.zeros(n_req, max(blocks_per), dtype=torch.int64)
++    dense_k, dense_v, cursor = [], [], 0
++    for r, seq_len in enumerate(seq_lens):
++        ids = order[cursor : cursor + blocks_per[r]]
++        cursor += blocks_per[r]
++        block_table[r, : len(ids)] = torch.tensor(ids)
++        k = torch.randn(seq_len, num_kv_heads, HEAD_DIM, generator=g, dtype=dtype)
++        v = torch.randn(seq_len, num_kv_heads, HEAD_DIM, generator=g, dtype=dtype)
++        dense_k.append(k)
++        dense_v.append(v)
++        for i in range(seq_len):
++            key_cache[ids[i // BLOCK_SIZE], i % BLOCK_SIZE] = k[i]
++            value_cache[ids[i // BLOCK_SIZE], i % BLOCK_SIZE] = v[i]
++
++    # query_start_loc IS cu_seqlens_q, built by the proposer as
++    # arange[:batch+1] * n_mask. _paged_attend reuses it rather than building an
++    # arange in-graph, whose length would divide a symbolic dim.
++    meta = _FakeMetadata(
++        block_table,
++        torch.tensor(seq_lens),
++        max(seq_lens),
++        query_start_loc=torch.arange(
++            0, (n_req + 1) * N_MASK, N_MASK, dtype=torch.int32
++        ),
++    )
++    # Pack into vLLM's REAL layout: one tensor, K and V concatenated on the last dim,
++    # (num_blocks, num_kv_heads, block_size, 2*head_dim). Building the fixture from the
++    # backend's documented layout, not an assumed [2, ...] stack, is what lets these
++    # tests fail on a wrong split.
++    packed = torch.cat([key_cache.transpose(1, 2), value_cache.transpose(1, 2)], dim=-1)
++    return packed, meta, dense_k, dense_v
++
++
++def _dense_reference(q, dense_k, dense_v, local_k, local_v, scale, n_rep):
++    """One dense attention over cat([target, local]) -- what the eager adapter does."""
++    outs = []
++    for r, (k_ctx, v_ctx) in enumerate(zip(dense_k, dense_v)):
++        qr = q[r * N_MASK : (r + 1) * N_MASK]
++        kr = torch.cat([k_ctx, local_k[r * N_MASK : (r + 1) * N_MASK]], dim=0)
++        vr = torch.cat([v_ctx, local_v[r * N_MASK : (r + 1) * N_MASK]], dim=0)
++        if n_rep > 1:
++            kr = kr.repeat_interleave(n_rep, dim=1)
++            vr = vr.repeat_interleave(n_rep, dim=1)
++        scores = torch.einsum("qhd,khd->hqk", qr, kr) * scale
++        probs = torch.softmax(scores.to(_acc_dtype(scores)), dim=-1).to(vr.dtype)
++        outs.append(torch.einsum("hqk,khd->qhd", probs, vr))
++    return torch.cat(outs, dim=0)
++
++
++def test_paged_plus_local_equals_dense():
++    for num_kv_heads, adapter_q_heads in [(4, 4), (4, 8)]:      # n_rep = 1, 2
++        for seq_lens in [[40, 17, 64], [16, 32, 48]]:          # ragged, block-aligned
++            _check_paged_plus_local_equals_dense(
++                num_kv_heads, adapter_q_heads, seq_lens
++            )
++
++
++def _check_paged_plus_local_equals_dense(num_kv_heads, adapter_q_heads, seq_lens):
++    """Merging the paged and local parts reproduces dense concat attention."""
++    torch.manual_seed(0)
++    n_req = len(seq_lens)
++    n_rep = adapter_q_heads // num_kv_heads
++    scale = HEAD_DIM**-0.5
++
++    kv_cache, meta, dense_k, dense_v = _make_paged_cache(seq_lens, num_kv_heads)
++    q = torch.randn(n_req * N_MASK, adapter_q_heads, HEAD_DIM, dtype=torch.float64)
++    local_k = torch.randn(n_req * N_MASK, num_kv_heads, HEAD_DIM, dtype=torch.float64)
++    local_v = torch.randn(n_req * N_MASK, num_kv_heads, HEAD_DIM, dtype=torch.float64)
++
++    out_p, lse_p = _paged_attend_reference(q, kv_cache, meta, N_MASK, scale)
++    out_l, lse_l = _local_attend(q, local_k, local_v, N_MASK, scale, n_rep)
++    merged = _merge_lse(out_p, lse_p, out_l, lse_l)
++
++    expected = _dense_reference(q, dense_k, dense_v, local_k, local_v, scale, n_rep)
++    torch.testing.assert_close(merged, expected, rtol=0, atol=1e-12)
++
++
++def test_paged_gather_respects_block_table():
++    """A gather ignoring the block table would read zeros or another request's KV."""
++    torch.manual_seed(0)
++    seq_lens = [40, 17, 64]
++    kv_cache, meta, dense_k, _ = _make_paged_cache(seq_lens, 4)
++    q = torch.randn(len(seq_lens) * N_MASK, 4, HEAD_DIM, dtype=torch.float64)
++    scale = HEAD_DIM**-0.5
++
++    ref, _ = _paged_attend_reference(q, kv_cache, meta, N_MASK, scale)
++    shuffled = _FakeMetadata(meta.block_table.flip(0), meta.seq_lens, meta.max_seq_len)
++    other, _ = _paged_attend_reference(q, kv_cache, shuffled, N_MASK, scale)
++    assert not torch.allclose(ref, other), (
++        "permuting the block table changed nothing, so the gather is not using it"
++    )
++
++
++def test_local_part_is_bidirectional_and_per_request():
++    """MASK slots see each other, and never another request's MASK slots."""
++    torch.manual_seed(0)
++    n_req = 3
++    q = torch.randn(n_req * N_MASK, 4, HEAD_DIM, dtype=torch.float64)
++    k = torch.randn(n_req * N_MASK, 4, HEAD_DIM, dtype=torch.float64)
++    v = torch.randn(n_req * N_MASK, 4, HEAD_DIM, dtype=torch.float64)
++    out, _ = _local_attend(q, k, v, N_MASK, HEAD_DIM**-0.5, 1)
++
++    # Perturb ONE of request 1's keys. Shifting all of a request's keys by the same
++    # vector is a no-op under softmax (every logit moves by q.c), so it would not test
++    # anything.
++    k2 = k.clone()
++    k2[N_MASK] += 5.0
++    out2, _ = _local_attend(q, k2, v, N_MASK, HEAD_DIM**-0.5, 1)
++    torch.testing.assert_close(out[:N_MASK], out2[:N_MASK], rtol=0, atol=0)
++    torch.testing.assert_close(out[2 * N_MASK :], out2[2 * N_MASK :], rtol=0, atol=0)
++    assert not torch.allclose(out[N_MASK : 2 * N_MASK], out2[N_MASK : 2 * N_MASK]), (
++        "request 1's own output ignored its own keys"
++    )
++
++    # Row 0 must depend on row 3's key: the block is bidirectional, not causal.
++    k3 = k.clone()
++    k3[3] += 5.0
++    out3, _ = _local_attend(q, k3, v, N_MASK, HEAD_DIM**-0.5, 1)
++    assert not torch.allclose(out[0], out3[0]), (
++        "MASK row 0 did not see row 3's key, so the local block is causal; the eager "
++        "adapter's own-region mask is all-zeros (bidirectional)"
++    )
++
++
++def test_merge_is_exact_and_lse_weighting_matters():
++    """The merge must be a true partition merge, not an average."""
++    torch.manual_seed(0)
++    shape = (12, 4, HEAD_DIM)
++    out_a = torch.randn(*shape, dtype=torch.float64)
++    out_b = torch.randn(*shape, dtype=torch.float64)
++    lse_a = torch.randn(12, 4, dtype=torch.float64)
++    lse_b = torch.randn(12, 4, dtype=torch.float64)
++
++    merged = _merge_lse(out_a, lse_a, out_b, lse_b)
++    # order independence is required of an exact partition merge
++    torch.testing.assert_close(
++        merged, _merge_lse(out_b, lse_b, out_a, lse_a), rtol=0, atol=1e-14
++    )
++    # equal LSEs degenerate to the mean; unequal ones must not
++    eq = _merge_lse(out_a, lse_a, out_b, lse_a)
++    torch.testing.assert_close(eq, (out_a + out_b) / 2, rtol=0, atol=1e-14)
++    assert not torch.allclose(merged, (out_a + out_b) / 2)
++
++
++def test_merge_survives_extreme_lse_gap():
++    """The paged part spans the whole sequence, so the gap is routinely large."""
++    out_a = torch.ones(4, 2, HEAD_DIM, dtype=torch.float64)
++    out_b = torch.zeros(4, 2, HEAD_DIM, dtype=torch.float64)
++    merged = _merge_lse(
++        out_a,
++        torch.full((4, 2), 800.0, dtype=torch.float64),
++        out_b,
++        torch.full((4, 2), -800.0, dtype=torch.float64),
++    )
++    assert torch.isfinite(merged).all(), (
++        "merge overflowed; row-max rescaling is missing"
++    )
++    torch.testing.assert_close(merged, out_a, rtol=0, atol=1e-12)
++
++
++def test_default_depth_map_matches_training_side():
++    """8 adapter layers over 36 target layers -> the shipped map."""
++    assert default_depth_map(8, 36) == [0, 4, 8, 12, 16, 20, 24, 28]
++    assert default_depth_map(0, 36) == []
++    assert default_depth_map(4, 36) == [0, 9, 18, 27]
++    # never out of range, even when asked for more layers than the target has
++
++    assert max(default_depth_map(40, 36)) < 36
++
++
++def test_every_vllm_symbol_the_port_imports_exists():
++    """Deferred imports must resolve against THIS fork, not upstream.
++
++    A function-local import of a symbol that exists upstream but not in this fork
++    (e.g. one an upstream PR moved) imports cleanly and passes every other test here;
++    it fails only at engine startup, after the target model has loaded.
++
++    So this walks every `from vllm... import ...` in the port, including function-local
++    ones, and checks the symbol is really there.
++    """
++    import ast
++    import importlib
++    import pathlib
++
++    import vllm.model_executor.models.qwen3_dstreamer as model_mod
++    import vllm.v1.spec_decode.dstreamer as prop_mod
++
++    # Compiled installs only; the port guards it with try/except ImportError.
++    OPTIONAL_MODULES = {"vllm.vllm_flash_attn"}
++
++    missing = []
++    for mod in (prop_mod, model_mod):
++        tree = ast.parse(pathlib.Path(mod.__file__).read_text())
++        for node in ast.walk(tree):
++            if not isinstance(node, ast.ImportFrom):
++                continue
++            if not node.module or not node.module.startswith("vllm"):
++                continue
++            if node.module in OPTIONAL_MODULES:
++                continue
++            try:
++                target = importlib.import_module(node.module)
++            except Exception as exc:  # noqa: BLE001
++                missing.append(f"{node.module}: {type(exc).__name__}")
++                continue
++            for alias in node.names:
++                if alias.name != "*" and not hasattr(target, alias.name):
++                    missing.append(f"{node.module}.{alias.name}")
++
++    assert not missing, (
++        f"the port imports vLLM symbols that do not exist in this fork: {missing}. "
++        f"A function-local import fails only at runtime, long after these tests pass."
++    )
++
++
++def test_split_kv_cache_matches_the_backend_layout():
++    """The packed cache must be split exactly as the attention backend splits it.
++
++    vLLM stores K and V in ONE tensor, concatenated on the last dim:
++        (num_blocks, num_kv_heads, block_size, 2*head_dim)
++    and the backend recovers them with `kv_cache.transpose(1, 2).split(head_size, -1)`.
++    Indexing kv_cache[0]/kv_cache[1] instead would read the first two BLOCKS as the
++    key and value caches -- no error, just an adapter attending to unrelated memory.
++    This pins the layout.
++    """
++    from vllm.model_executor.models.qwen3_dstreamer import _split_kv_cache
++
++    num_blocks, num_kv_heads, block_size, head_dim = 5, 4, 16, HEAD_DIM
++    k_true = torch.randn(num_blocks, num_kv_heads, block_size, head_dim)
++    v_true = torch.randn(num_blocks, num_kv_heads, block_size, head_dim)
++    packed = torch.cat([k_true, v_true], dim=-1)  # (B, H, N, 2*D)
++
++    k_got, v_got = _split_kv_cache(packed, head_dim)
++
++    # Expected shape is the flash paged layout: (num_blocks, block_size, heads, dim)
++    assert tuple(k_got.shape) == (num_blocks, block_size, num_kv_heads, head_dim)
++    torch.testing.assert_close(k_got, k_true.transpose(1, 2), rtol=0, atol=0)
++    torch.testing.assert_close(v_got, v_true.transpose(1, 2), rtol=0, atol=0)
++
++    # And the naive guess must NOT agree, or this test proves nothing.
++    assert packed[0].shape != k_got.shape, (
++        "kv_cache[0] happens to have the same shape as the correct split; this test "
++        "would not catch the indexing bug it exists for"
++    )
++
++
++def test_merge_preserves_input_dtype():
++    for dtype in (torch.bfloat16, torch.float16, torch.float32):
++        _check_merge_preserves_input_dtype(dtype)
++
++
++def _check_merge_preserves_input_dtype(dtype):
++    """The merge must return the dtype it was given.
++
++    The LSE weights are float32, so `out(bf16) * w(float32)` promotes the result and the
++    following o_proj dies with "expected mat1 and mat2 to have the same dtype, but got:
++    float != c10::BFloat16" -- at runtime, after the model has loaded. None of the fp64
++    parity tests could see this, because in float64 the promotion is a no-op.
++    """
++    out_a = torch.randn(8, 4, HEAD_DIM, dtype=dtype)
++    out_b = torch.randn(8, 4, HEAD_DIM, dtype=dtype)
++    # LSEs are float32 in production regardless of the activation dtype
++    lse_a = torch.randn(8, 4, dtype=torch.float32)
++    lse_b = torch.randn(8, 4, dtype=torch.float32)
++    merged = _merge_lse(out_a, lse_a, out_b, lse_b)
++    assert merged.dtype == dtype, (
++        f"merge returned {merged.dtype} for {dtype} inputs; a linear layer downstream "
++        f"will reject it"
++    )
++    assert merged.shape == out_a.shape
++
++
++def _contract_enforcing_flash(seen):
++    """A flash_attn_varlen_func stub that enforces the REAL kernel's shape contract.
++
++    mha_varlen_fwd infers batch_size from cu_seqlens_q and rejects a block_table whose
++    first dimension disagrees:
++
++        RuntimeError: mha_varlen_fwd ... block_table must have shape
++                      (batch_size, max_num_blocks_per_seq)
++
++    Reproducing that check in-process is what lets a CPU test cover the flash
++    path at all -- the compiled kernel is unavailable here, so without the stub
++    _paged_attend silently falls back to the dense reference and the bug is
++    untestable.
++    """
++
++    def fake_flash(*, q, k, v, cu_seqlens_q, seqused_k, max_seqlen_q, max_seqlen_k,
++                   softmax_scale, causal, block_table, return_softmax_lse):
++        batch_size = cu_seqlens_q.numel() - 1
++        if block_table.shape[0] != batch_size:
++            raise RuntimeError(
++                "mha_varlen_fwd, flash_api.cpp:673, block_table must have shape "
++                "(batch_size, max_num_blocks_per_seq)"
++            )
++        if seqused_k.shape[0] != batch_size:
++            raise RuntimeError("mha_varlen_fwd, seqused_k must have batch_size entries")
++        if cu_seqlens_q[-1].item() != q.shape[0]:
++            raise RuntimeError("mha_varlen_fwd, cu_seqlens_q does not cover q")
++        seen["batch_size"] = batch_size
++        seen["q_rows"] = q.shape[0]
++        return (
++            torch.zeros_like(q),
++            torch.zeros(q.shape[0], q.shape[1], dtype=torch.float32),
++        )
++
++    mod = types.ModuleType("vllm.vllm_flash_attn")
++    mod.flash_attn_varlen_func = fake_flash
++    return mock.patch.dict(sys.modules, {"vllm.vllm_flash_attn": mod})
++
++
++def test_paged_attend_tolerates_a_padded_query_buffer():
++    """Under cudagraphs the query buffer is padded; block_table and seq_lens are not.
++
++    vLLM runs the forward over a buffer padded up to a captured size. Deriving
++    the request count from the buffer would build a cu_seqlens_q for the padded
++    batch, and flash-attn rejects the mismatched block_table. Under enforce_eager
++    the padded and actual sizes coincide, so only cudagraph runs hit this.
++    """
++    seen = {}
++    with _contract_enforcing_flash(seen):
++
++        n_req, n_heads, num_kv_heads = 3, 8, 8
++        real_rows = n_req * N_MASK          # 12
++        padded_rows = 32                    # a captured cudagraph size
++        seq_lens = [40, 17, 63]
++
++        packed, meta, _, _ = _make_paged_cache(seq_lens, num_kv_heads)
++        meta.num_actual_tokens = real_rows
++
++        qh = torch.randn(padded_rows, n_heads, HEAD_DIM, dtype=torch.float64)
++        out, lse = _paged_attend(qh, packed, meta, N_MASK, 1.0)
++
++        assert seen["batch_size"] == n_req, (
++            f"flash-attn was told batch_size={seen['batch_size']}, expected {n_req}. "
++            f"The request count must come from num_actual_tokens, not the padded "
++            f"buffer."
++        )
++        assert seen["q_rows"] == real_rows, (
++            f"passed {seen['q_rows']} query rows, expected {real_rows} -- the padding "
++            f"must be sliced off before the kernel call."
++        )
++        # The caller reshapes on the buffer's size, so the padding has to come back.
++        assert out.shape == (padded_rows, n_heads, HEAD_DIM), out.shape
++        assert lse.shape == (padded_rows, n_heads), lse.shape
++        assert torch.isfinite(lse).all(), (
++            "padded LSE rows must stay finite for the merge"
++        )
++
++
++def test_padded_buffer_without_the_fix_is_rejected():
++    """Guards the stub itself: it must reproduce the real kernel's rejection.
++
++    If num_actual_tokens is absent, _paged_attend falls back to trusting the
++    buffer, and the contract check has to fire. A stub
++    that accepted anything would let the padded test above pass without proving
++    a thing.
++    """
++    seen = {}
++    with _contract_enforcing_flash(seen):
++
++        seq_lens = [40, 17, 63]
++        packed, meta, _, _ = _make_paged_cache(seq_lens, 8)
++        assert not hasattr(meta, "num_actual_tokens")
++
++        qh = torch.randn(32, 8, HEAD_DIM, dtype=torch.float64)   # 32 != 3 * N_MASK
++        try:
++            _paged_attend(qh, packed, meta, N_MASK, 1.0)
++        except (RuntimeError, AssertionError) as exc:
++            msg = str(exc)
++        else:
++            raise AssertionError("the flash stub accepted a padded buffer")
++        assert "block_table" in msg or "fewer requests" in msg, msg
++
++
++def _symbolic_graph(fn, *args):
++    """Trace with symbolic shapes, the way vLLM's compile sees the model."""
++    from torch.fx.experimental.proxy_tensor import make_fx
++
++    return make_fx(fn, tracing_mode="symbolic")(*args)
++
++
++def test_only_the_paged_read_is_opaque_and_the_rest_is_traced():
++    """The opaque region must be MINIMAL: the paged read only.
++
++    Putting the WHOLE two-part attention inside one custom op keeps attention
++    metadata out of the captured graph, but also takes the local block's and the
++    merge's small elementwise and matmul kernels out of the compiled graph, where
++    Inductor fuses them. So the requirement is two-sided and both halves matter:
++      * the paged read is ONE opaque node -- it reads attention metadata and must not be
++        captured into a cudagraph;
++      * the local MASK block and the LSE merge ARE traced, so they can fuse.
++    """
++    import re
++
++    n_mask, n_heads, n_kv, head_dim = N_MASK, 8, 8, HEAD_DIM
++
++    def attend(q, k, v):
++        num_tokens = q.shape[0]
++        qh = q.view(num_tokens, n_heads, head_dim)
++        kh = k.view(num_tokens, n_kv, head_dim)
++        vh = v.view(num_tokens, n_kv, head_dim)
++        out_l, lse_l = _local_attend(qh, kh, vh, n_mask, 1.0, 1)
++        out_p = torch.empty_like(qh)
++        lse_p = torch.empty(num_tokens, n_heads, dtype=torch.float32)
++        torch.ops.vllm.dstreamer_paged_attend(
++            q, out_p, lse_p, "adapter.0.attn", n_mask, n_heads, head_dim, 1.0
++        )
++        return _merge_lse(out_p, lse_p, out_l, lse_l).reshape(num_tokens, -1)
++
++    q = torch.randn(3 * n_mask, n_heads * head_dim)
++    k = torch.randn(3 * n_mask, n_kv * head_dim)
++    v = torch.randn_like(k)
++    gm = _symbolic_graph(attend, q, k, v)
++
++    calls = [
++        n for n in gm.graph.nodes
++        if n.op == "call_function" and "dstreamer_paged_attend" in str(n.target)
++    ]
++    assert len(calls) == 1, (
++        f"expected exactly one opaque dstreamer_paged_attend node, found {len(calls)}"
++    )
++
++    # A SYMBOLIC DIVISOR IS THE HAZARD, NOT DIVISION ITSELF. A divisor that is a
++    # symbolic expression Inductor cannot prove nonzero, e.g.
++    #     ps0 = (2*s72) // (s72 // 4)   ->  ZeroDivisionError
++    # fails at small sizes. Resolving a -1 in a reshape emits `sym_numel // 256`,
++    # which divides by a literal and is always safe. Rejecting every `//` would
++    # forbid ordinary reshapes and make this test unfixable without pulling the merge
++    # back inside the op -- the opposite of the intent.
++    bad = [
++        d for d in re.findall(r"//\s*([^\s;)]+)", gm.code)
++        if not d.lstrip("-").isdigit()
++    ]
++    assert not bad, (
++        f"division by a NON-CONSTANT divisor in the traced graph: {bad}. Such a "
++        f"divisor can be zero and raise ZeroDivisionError. Shape arithmetic whose "
++        f"divisor depends on a symbolic dim must stay inside the op."
++    )
++
++    # THE OTHER HALF: the local block and the merge must be IN the graph, or the fusion
++    # this split exists for is not happening. Their signature ops are a
++    # softmax/logsumexp pair and an exp from the merge weights.
++    traced = {str(n.target) for n in gm.graph.nodes if n.op == "call_function"}
++    joined = " ".join(traced)
++    for needed in ("softmax", "logsumexp", "exp"):
++        assert needed in joined, (
++            f"'{needed}' is not in the traced graph, so the local attention or the LSE "
++            f"merge has been pulled back inside the opaque op, which leaves their "
++            f"kernels unfused. Traced ops: {sorted(traced)}"
++        )
++
++
++def test_dstreamer_paged_attend_schema_marks_outputs_mutable():
++    """`output` must be declared mutable or torch.compile may drop the write.
++
++    The op writes its result into a caller-allocated buffer, matching
++    unified_attention_with_output. If mutates_args did not list it, the graph would
++    treat the call as dead code -- the adapter's attention would silently contribute
++    nothing and only acceptance would show it.
++    """
++    schema = str(torch.ops.vllm.dstreamer_paged_attend.default._schema)
++    for arg in ("Tensor(a1!) out", "Tensor(a2!) lse"):
++        assert arg in schema, (
++            f"{arg} is not marked as mutated in the schema: {schema}. Both are "
++            f"written by the op; an unmarked output would let the graph treat the "
++            f"call as dead code."
++        )
++
++
++def load_tests(loader, tests, pattern):
++    """unittest entry point: every module-level test_* function is one test case."""
++    suite = unittest.TestSuite()
++    for name, fn in list(globals().items()):
++        if name.startswith("test_") and callable(fn):
++            suite.addTest(unittest.FunctionTestCase(fn, description=name))
++    return suite
+diff --git a/tests/v1/spec_decode/test_dstreamer_config.py b/tests/v1/spec_decode/test_dstreamer_config.py
+new file mode 100644
+index 0000000..d459925
+--- /dev/null
++++ b/tests/v1/spec_decode/test_dstreamer_config.py
+@@ -0,0 +1,260 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
++"""dStreamer speculative-config plumbing.
++
++These are the values that decide how many cache slots the scheduler reserves and how
++many drafts are sampled. They are cheap to check and expensive to get wrong: a bad
++slot count corrupts the verify window, and a bad draft count silently costs a token
++per iteration.
++
++Run: python -m unittest tests/v1/spec_decode/test_dstreamer_config.py -v
++"""
++
++import unittest
++from unittest import mock
++
++from vllm.config.speculative import SpeculativeConfig, SpeculativeMethod
++from vllm.model_executor.models.registry import _SPECULATIVE_DECODING_MODELS
++
++
++def _spec_config(num_speculative_tokens=3, method="dstreamer", parallel=True):
++    """A SpeculativeConfig shell with only the fields these properties read.
++
++    Built via __new__ rather than the validating constructor, which would demand a
++    real target and draft model on disk. The point here is the arithmetic.
++    """
++    cfg = SpeculativeConfig.__new__(SpeculativeConfig)
++    cfg.method = method
++    cfg.num_speculative_tokens = num_speculative_tokens
++    cfg.parallel_drafting = parallel
++    cfg.draft_model_config = None
++    return cfg
++
++
++def test_dstreamer_is_a_valid_method():
++    from typing import get_args
++
++    def flatten(t):
++        out = []
++        for a in get_args(t):
++            out.extend(flatten(a) if get_args(a) else [a])
++        return out
++
++    assert "dstreamer" in flatten(SpeculativeMethod)
++
++
++def test_registered_architecture():
++    """The converter writes architectures=["DStreamerDraftModel"]; it must resolve."""
++    assert "DStreamerDraftModel" in _SPECULATIVE_DECODING_MODELS
++    module, cls = _SPECULATIVE_DECODING_MODELS["DStreamerDraftModel"]
++    assert (module, cls) == ("qwen3_dstreamer", "DStreamerQwen3ForCausalLM")
++
++
++def test_use_dstreamer_predicate():
++    assert _spec_config().use_dstreamer()
++    assert not _spec_config(method="dflash").use_dstreamer()
++    # dStreamer must NOT be an "eagle" method: that group means the drafter consumes
++    # the target's hidden states, and pulls in aux-hidden-state plumbing.
++    assert not _spec_config().use_eagle()
++    assert not _spec_config().use_dflash()
++
++
++def test_additional_slots_equals_num_speculative_tokens():
++    for num_spec in (1, 3, 7):
++        _check_additional_slots(num_spec)
++
++
++def _check_additional_slots(num_spec):
++    """The K verify positions need slots; the MASK queries need none.
++
++    One query slot per decoding request is already in the scheduler budget, so a
++    window of K = 1 + num_speculative_tokens needs num_speculative_tokens more. The
++    n_mask MASK queries are never cached, so they add nothing -- which is why this is
++    not the generic parallel-drafting answer of K-1.
++    """
++    cfg = _spec_config(num_speculative_tokens=num_spec)
++    assert cfg.max_num_new_slots_for_drafting == num_spec
++
++
++def test_dstreamer_differs_from_generic_parallel_drafting():
++    """Guards the branch: without it, dStreamer would fall through to K-1."""
++    zs = _spec_config(num_speculative_tokens=3)
++    generic = _spec_config(num_speculative_tokens=3, method="eagle3")
++    assert zs.max_num_new_slots_for_drafting == 3
++    assert generic.max_num_new_slots_for_drafting == 2
++
++
++def test_model_returns_tuple_is_false():
++    """The adapter stack returns one tensor, so propose() must not unpack it.
++
++    The base default is `method not in ("mtp", "draft_model", "dflash")`, which puts
++    "dstreamer" on the tuple side; propose() then does
++    `last_hidden, hidden = ret_hidden_states` on our [num_tokens, hidden] tensor and
++    raises "too many values to unpack (expected 2)" at the first draft.
++    """
++    from vllm.v1.spec_decode.dstreamer import DStreamerProposer
++
++    # The override is a plain method on the class; calling it unbound with a stub avoids
++    # constructing a proposer (which needs a GPU, a target model and a KV cache).
++    class _Stub:
++        method = "dstreamer"
++
++    assert DStreamerProposer.model_returns_tuple(_Stub()) is False
++
++    # And the base default would have got it wrong, which is why the override exists.
++    from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
++
++    assert SpecDecodeBaseProposer.model_returns_tuple(_Stub()) is True
++
++
++def test_dstreamer_attend_is_registered_as_an_attention_op():
++    """The op MUST be in CompilationConfig._attention_ops, or acceptance silently dies.
++
++    _attention_ops becomes splitting_ops, which is what keeps an op OUTSIDE the
++    captured cudagraph. dstreamer_attend reads attention metadata -- block table,
++    seq_lens, num_actual_tokens -- from the forward context and calls flash-attn
++    eagerly. Captured inside a cudagraph, that Python runs exactly once and every
++    replay reuses the metadata from capture time.
++
++    Without it, acceptance collapses and nothing raises -- dStreamer's verify path
++    is the unmodified target, so the output stays correct and only the speedup
++    disappears. No other test covers this failure mode.
++    """
++    from vllm.config.compilation import CompilationConfig
++
++    assert "vllm::dstreamer_paged_attend" in CompilationConfig._attention_ops, (
++        "vllm::dstreamer_paged_attend is missing from "
++        "CompilationConfig._attention_ops, "
++        "so it will be captured into a cudagraph and replay stale attention "
++        "metadata. Acceptance collapses with no error."
++    )
++
++
++def test_attention_ops_reach_splitting_ops_for_v1():
++    """Guards the assumption above: _attention_ops is what populates splitting_ops.
++
++    If vLLM ever stopped deriving splitting_ops from _attention_ops, the membership test
++    would keep passing while the op became capturable again -- so the link itself is
++    asserted, not assumed.
++    """
++    import inspect
++
++    from vllm.config.compilation import CompilationConfig
++
++    src = inspect.getsource(CompilationConfig.set_splitting_ops_for_v1)
++    assert "_attention_ops" in src, (
++        "set_splitting_ops_for_v1 no longer derives splitting_ops from _attention_ops. "
++        "Registering dstreamer_paged_attend there may no longer exclude it from "
++        "cudagraph "
++        "capture -- re-verify how the op is kept out of the captured graph."
++    )
++
++
++def test_dummy_run_pads_to_a_whole_number_of_requests():
++    """The drafter must never be asked to draft a partial request.
++
++    Its layers reshape the query buffer to (n_req, n_mask, heads, dim), which is
++    impossible when num_tokens is not a multiple of n_mask -- and _dummy_run calls
++    the drafter at the cudagraph capture sizes, which can be smaller than n_mask.
++
++    The local block and the LSE merge are in the traced graph (so Inductor can fuse
++    them), so with a partial request Inductor derives n_mask from a symbolic divisor
++    that is zero at num_tokens=1:
++
++        ZeroDivisionError: integer division or modulo by zero
++
++    Padding in dummy_run fixes it at the source and keeps the graph free of
++    data-dependent control flow, which is what lets it compile and capture.
++    """
++    from vllm.v1.spec_decode.dstreamer import DStreamerProposer
++    from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
++
++    seen = []
++    # Patch the BASE dummy_run and drive a real subclass, so the override's own
++    # super() dispatch is exercised. An unbound call with a plain stub cannot work:
++    # super() resolves through the MRO, and a non-subclass is not on it. Reimplementing
++    # the arithmetic in the test would be worse still -- it would keep passing after
++    # the shipped formula changed.
++    with mock.patch.object(
++        SpecDecodeBaseProposer, "dummy_run",
++        lambda self, num_tokens, *a, **k: seen.append(num_tokens), create=True,
++    ):
++
++        class _Probe(DStreamerProposer):
++            # skip the real __init__: it needs a GPU and a target model
++            def __init__(self):
++                self.n_mask = 4
++
++        probe = _Probe()
++        for requested in (1, 2, 3, 4, 5, 8, 9, 12):
++            probe.dummy_run(requested)
++
++        assert all(n % 4 == 0 and n >= 4 for n in seen), (
++            f"dummy_run passed token counts that are not whole requests: {seen}. "
++            f"A value "
++            f"below n_mask, or not a multiple of it, makes the (n_req, n_mask, ...) "
++            f"reshape impossible and reintroduces the ZeroDivisionError."
++        )
++        # Rounds UP, never down: truncating would silently drop a request's queries.
++        assert seen == [4, 4, 4, 4, 8, 8, 12, 12], seen
++
++
++def test_async_scheduling_is_enabled_for_dstreamer_at_both_gates():
++    """dStreamer must be exempt at BOTH async-scheduling gates, not one.
++
++    The policy is enforced twice in VllmConfig and the two must agree:
++
++      1. an auto-disable branch, taken when async_scheduling is None, which logs
++         "Async scheduling not supported with %s-based speculative decoding";
++      2. a validator that RAISES when async scheduling is on.
++
++    Exempting only (1) is worse than exempting neither: async scheduling stays
++    enabled and (2) then rejects it at draft-config validation, so the engine
++    fails to start. Hence both gates are checked.
++
++    dStreamer qualifies for the same reason dflash does: nothing in its draft
++    path reads sampled state on the host. The proposer takes the bonus token and
++    num_rejected_tokens as GPU tensors and computes the adapter's context as
++    (seq_lens - num_rejected) on device.
++    """
++    import inspect
++
++    from vllm.config.vllm import VllmConfig
++
++    src = inspect.getsource(VllmConfig)
++    gates = {
++        "validator (raises)": "Currently, async scheduling is only supported",
++        "auto-disable (warns)": "Async scheduling not supported with",
++    }
++    for name, marker in gates.items():
++        idx = src.find(marker)
++        assert idx != -1, f"the {name} gate has moved or gone: {marker!r}"
++        guard = src[max(0, idx - 1800):idx]
++        assert 'method != "dstreamer"' in guard, (
++            f"dstreamer is not exempted at the {name} async-scheduling gate. "
++            f"Both gates enforce the same policy and must agree: exempting only "
++            f"the auto-disable one leaves async scheduling enabled and the "
++            f"validator then raises at startup."
++        )
++
++
++def test_dstreamer_does_not_disable_padded_drafter_batch():
++    """A separate branch disables async scheduling when this is set.
++
++    Checked because it is a second, independent way to lose async scheduling
++    silently.
++    """
++    cfg = _spec_config()
++    assert getattr(cfg, "disable_padded_drafter_batch", False) is False, (
++        "disable_padded_drafter_batch is set for dstreamer, which disables async "
++        "scheduling in a different branch of VllmConfig."
++    )
++
++
++def load_tests(loader, tests, pattern):
++    """unittest entry point: every module-level test_* function is one test case."""
++    suite = unittest.TestSuite()
++    for name, fn in list(globals().items()):
++        if name.startswith("test_") and callable(fn):
++            suite.addTest(unittest.FunctionTestCase(fn, description=name))
++    return suite
+diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
+index 970da10..9af8c2b 100644
+--- a/vllm/config/compilation.py
++++ b/vllm/config/compilation.py
+@@ -778,6 +778,13 @@ class CompilationConfig:
+         "vllm::rocm_aiter_sparse_attn_indexer",
+         "vllm::deepseek_v4_attention",
+         "vllm::hpc_rope_norm_forward",
++        # dStreamer's paged read of the target's KV. It MUST be here. The op reads
++        # attention metadata (block table, seq_lens, num_actual_tokens) from the
++        # forward context and calls flash-attn eagerly; captured inside a cudagraph,
++        # that Python runs once and the replay reuses stale metadata. The drafts stay
++        # fluent and acceptance collapses with no error, because dStreamer's verify
++        # path is the unmodified target, so only the speedup disappears.
++        "vllm::dstreamer_paged_attend",
+     ]
+ 
+     def compute_hash(self) -> str:
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index 564f13c..8772cae 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -64,6 +64,10 @@ MTPModelTypes = Literal[
+ NgramGPUTypes = Literal["ngram_gpu"]
+ DFlashModelTypes = Literal["dflash"]
+ DSparkModelTypes = Literal["dspark"]
++# dStreamer is NOT in EagleModelTypes: that group means "drafts from the target's hidden
++# states". dStreamer drafts from the target's KV CACHE instead, so it wants none of the
++# aux-hidden-state plumbing those methods pull in.
++DStreamerModelTypes = Literal["dstreamer"]
+ EagleModelTypes = Literal[
+     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
+ ]
+@@ -77,6 +81,7 @@ SpeculativeMethod = Literal[
+     EagleModelTypes,
+     NgramGPUTypes,
+     DSparkModelTypes,
++    DStreamerModelTypes,
+ ]
+ RejectionSampleMethod = Literal["standard", "synthetic", "block"]
+ DraftSampleMethod = Literal["greedy", "probabilistic"]
+@@ -623,6 +628,11 @@ class SpeculativeConfig:
+                 # Convert to tuple to make it hashable
+                 factors.append(tuple(layer_ids))
+ 
++        # The dStreamer adapter is compiled as its own graph, and its shapes (layers,
++        # q heads, MLP rank, n_mask) all come from the draft config.
++        if self.method == "dstreamer" and self.draft_model_config is not None:
++            factors.append(self.draft_model_config.hf_config.to_json_string())
++
+         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
+         return hash_str
+ 
+@@ -1239,7 +1249,13 @@ class SpeculativeConfig:
+                         draft_hf.truncated_vocab_size = target_vocab
+ 
+                 # Automatically detect the method
+-                if self.method in ("eagle", "eagle3", "dflash", "dspark"):
++                if self.method in (
++                    "eagle",
++                    "eagle3",
++                    "dflash",
++                    "dspark",
++                    "dstreamer",
++                ):
+                     pass
+                 # examples:
+                 # yuhuili/EAGLE-LLaMA3-Instruct-8B
+@@ -1367,7 +1383,9 @@ class SpeculativeConfig:
+                     ):
+                         hf.n_predict = hf.block_size
+ 
+-                if self.method in ("dflash", "dspark"):
++                if self.method in ("dflash", "dspark", "dstreamer"):
++                    # dStreamer emits all n_mask MASK slots in a single adapter pass --
++                    # that parallelism is the method, not an optimisation of it.
+                     self.parallel_drafting = True
+ 
+                 if self.num_speculative_tokens is not None and hasattr(
+@@ -1766,6 +1784,15 @@ class SpeculativeConfig:
+             # DFlash uses one bonus query followed by K mask queries.
+             return num_draft_tokens
+ 
++        if self.use_dstreamer():
++            # Same COUNT as DFlash, for a different reason. dStreamer's n_mask adapter
++            # queries need no cache slots at all -- their K/V is never written anywhere
++            # (slot_mapping is PADDING_SLOT_ID throughout, and the adapter's Attention
++            # shares the target's cache read-only). The slots are needed by the VERIFY
++            # pass, which runs K = 1 + num_speculative_tokens queries; one is already in
++            # the scheduler budget, leaving num_speculative_tokens additional.
++            return num_draft_tokens
++
+         if self.parallel_drafting:
+             if self.uses_draft_model():
+                 # PARD does not shift the existing input, so all K query
+@@ -1806,6 +1833,9 @@ class SpeculativeConfig:
+     def use_dflash(self) -> bool:
+         return self.method == "dflash"
+ 
++    def use_dstreamer(self) -> bool:
++        return self.method == "dstreamer"
++
+     def use_dspark(self) -> bool:
+         return self.method == "dspark"
+ 
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index e0d6444..3fd0e5f 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1242,10 +1242,16 @@ class VllmConfig:
+                     and self.speculative_config.method not in get_args(NgramGPUTypes)
+                     and self.speculative_config.method != "draft_model"
+                     and self.speculative_config.method != "dspark"
++                    # See the matching exemption in the auto-disable branch below. THIS
++                    # gate is the one that RAISES. Exempting only the auto-disable
++                    # branch leaves async scheduling enabled and then fails here at
++                    # draft-config validation with a ValueError naming the supported
++                    # methods. The policy is enforced in two places and both must agree.
++                    and self.speculative_config.method != "dstreamer"
+                 ):
+                     raise ValueError(
+                         "Currently, async scheduling is only supported "
+-                        "with EAGLE/MTP/Draft Model/NGram GPU/DSpark kind of "
++                        "with EAGLE/MTP/Draft Model/NGram GPU/DSpark/dStreamer kind of "
+                         "speculative decoding"
+                     )
+                 if self.speculative_config.disable_padded_drafter_batch:
+@@ -1275,6 +1281,21 @@ class VllmConfig:
+                 and self.speculative_config.method not in get_args(NgramGPUTypes)
+                 and self.speculative_config.method != "draft_model"
+                 and self.speculative_config.method != "dspark"
++                # dstreamer belongs here for the same reason dflash does: nothing
++                # in its draft path reads sampled state on the host. The proposer
++                # takes the bonus token and num_rejected_tokens as GPU tensors and
++                # computes the adapter's context as (seq_lens - num_rejected) on
++                # device, so step N+1 can be scheduled while step N still runs.
++                #
++                # It is kept out of EagleModelTypes deliberately -- it consumes the
++                # target's KV, not its hidden states -- so without this exemption it
++                # would lose async scheduling.
++                #
++                # Greedy dStreamer verifies with the unmodified target, so its output
++                # must match the no-speculation baseline token for token;
++                # benchmark_vllm_vs_dflash.sh asserts that and prints DIVERGED if it
++                # does not.
++                and self.speculative_config.method != "dstreamer"
+             ):
+                 logger.warning_once(
+                     "Async scheduling not supported with %s-based "
+@@ -1321,6 +1342,25 @@ class VllmConfig:
+             else:
+                 self.parallel_config.disable_nccl_for_dp_synchronization = False
+ 
++        # dStreamer's adapter reads the target's paged KV through FlashAttention's
++        # varlen kernel and metadata, so the target must use FLASH_ATTN. Auto-selection
++        # picks FlashInfer on Blackwell, which has neither.
++        if (
++            self.speculative_config is not None
++            and self.speculative_config.method == "dstreamer"
++        ):
++            from vllm.v1.attention.backends.registry import AttentionBackendEnum
++
++            backend = self.attention_config.backend
++            if backend is None:
++                self.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
++                logger.info_once("dstreamer: using the FLASH_ATTN attention backend.")
++            elif backend != AttentionBackendEnum.FLASH_ATTN:
++                raise ValueError(
++                    "speculative method 'dstreamer' requires the FLASH_ATTN "
++                    f"attention backend, got {backend.name}."
++                )
++
+         if (
+             self.speculative_config is not None
+             and self.scheduler_config.async_scheduling
+@@ -2568,6 +2608,7 @@ class VllmConfig:
+                 "mtp",
+                 "dflash",
+                 "dspark",
++                "dstreamer",
+                 "extract_hidden_states",
+             ):
+                 unsupported.append(f"speculative method '{speculative_config.method}'")
+@@ -2577,7 +2618,8 @@ class VllmConfig:
+             # own speculators.
+             if (
+                 speculative_config.parallel_drafting
+-                and speculative_config.method not in ("dflash", "dspark")
++                and speculative_config.method
++                not in ("dflash", "dspark", "dstreamer")
+             ):
+                 unsupported.append("parallel drafting for EAGLE speculative decoding")
+ 
+diff --git a/vllm/model_executor/models/gptoss_dstreamer.py b/vllm/model_executor/models/gptoss_dstreamer.py
+new file mode 100644
+index 0000000..047b37d
+--- /dev/null
++++ b/vllm/model_executor/models/gptoss_dstreamer.py
+@@ -0,0 +1,613 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
++# Portions adapted from vLLM (https://github.com/vllm-project/vllm), Copyright
++# contributors to the vLLM project, licensed under Apache-2.0; see ACKNOWLEDGEMENTS.
++"""dStreamer draft model for gpt-oss.
++
++The same scheme as ``qwen3_dstreamer``: adapter layers cross-attend into the *target's*
++KV cache at trained depths instead of projecting their own K/V, so each adapter layer
++shares its target layer's cache and allocates no blocks of its own. The split-attention
++machinery is imported from that module rather than copied -- the paged read, the local
++MASK block and the log-sum-exp merge are architecture-independent, and a second copy
++would drift.
++
++WHAT IS ACTUALLY DIFFERENT ON gpt-oss
++Four things, from the eager training model (``modeling_gpt_oss_ss.py``) and vLLM's
++own ``gpt_oss.py``:
++
++1. **Attention sinks.** A learned per-head logit joins the softmax denominator. This is
++   the one genuinely new mechanism; see ``_apply_sink``.
++2. **Ungated MLP.** ``down(silu(up(x)))``, not SwiGLU. So one ``up`` projection of
++   width ``adapter_mlp_rank``, not a fused ``gate_up`` of ``2 * rank`` -- which also
++   changes how the converter infers the rank.
++3. **No q_norm / k_norm.** Qwen3's adapter carries per-head norms; this one does not.
++4. **Biases on q/k/v/o**, matching gpt-oss's own attention, and gpt-oss's yarn RoPE
++   built exactly as ``gpt_oss.GptOssAttention`` builds it.
++
++Everything else -- the window layout, the MASK slots, slot 0 carrying the correction,
++``num_speculative_tokens = n_mask - 1`` -- is unchanged, so the V2 speculator needs no
++per-architecture code beyond resolving layer names.
++
++TAPS MUST BE FULL-ATTENTION LAYERS. gpt-oss alternates sliding and full attention. A
++sliding layer holds keys, so nothing raises if one is tapped, but its *compute* is
++masked to ``sliding_window`` (128) -- so the adapter would read a window where it was
++trained on the prefix. ``default_depth_map`` here therefore strides over the
++full-attention layers only, and the model asserts every tap against
++``config.layer_types``.
++"""
++
++from __future__ import annotations
++
++import os
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++
++from vllm.compilation.decorators import support_torch_compile
++from vllm.config import CacheConfig, VllmConfig
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++)
++from vllm.logger import init_logger
++from vllm.model_executor.layers.attention import Attention
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    QKVParallelLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
++from vllm.model_executor.layers.rotary_embedding import get_rope
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.v1.attention.backend import AttentionType
++
++from .qwen3_dstreamer import _acc_dtype, _local_attend, _merge_lse
++from .utils import maybe_prefix
++
++logger = init_logger(__name__)
++
++DEFAULT_N_ADAPTER_LAYERS = 8
++
++# The eager adapter's RMSNorm defaults to eps=1e-6 and does NOT read the target's
++# rms_norm_eps (modeling_gpt_oss_ss.RMSNorm, and GptOssSpecAdapterLayer constructing it
++# with no eps). The Qwen3 adapter does read the target's, which is why that port passes
++# config.rms_norm_eps and this one must not blindly copy it. The converter writes
++# adapter_rms_norm_eps so the served value comes from the trained code rather than from
++# whichever value the target happens to carry.
++EAGER_ADAPTER_RMS_EPS = 1e-6
++
++
++def full_kv_layer_indices(config) -> list[int]:
++    """Target layers whose KV spans the whole prefix -- the only valid adapter taps.
++
++    Mirrors the training-side ``masks_gpt_oss.full_kv_layer_indices``. A model
++    with no ``layer_types`` is uniform full attention, so every layer qualifies.
++    """
++    layer_types = getattr(config, "layer_types", None)
++    if not layer_types:
++        return list(range(config.num_hidden_layers))
++    return [i for i, t in enumerate(layer_types) if t == "full_attention"]
++
++
++def default_depth_map(n_adapter_layers: int, config) -> list[int]:
++    """``n_adapter_layers`` taps over the full-attention layers, endpoint-inclusive.
++
++    Endpoint-inclusive rather than a floor-divided stride, matching
++    ``modeling_gpt_oss_ss.default_depth_map`` exactly: on gpt-oss-20b a ``len // 8``
++    stride would stop at layer 17 and drop the three deepest full-attention layers.
++    For 24 layers and 8 taps this gives ``[1, 5, 7, 11, 13, 17, 19, 23]``.
++
++    Raises:
++        ValueError: if more taps are requested than there are full-prefix layers.
++    """
++    cand = full_kv_layer_indices(config)
++    if n_adapter_layers > len(cand):
++        raise ValueError(
++            f"n_adapter_layers={n_adapter_layers} exceeds the {len(cand)} full-prefix "
++            f"KV layers {cand}; an adapter layer cannot read a cache that does not "
++            f"span the prefix"
++        )
++    if n_adapter_layers == 1:
++        return [cand[-1]]
++    span = len(cand) - 1
++    return [
++        cand[round(i * span / (n_adapter_layers - 1))]
++        for i in range(n_adapter_layers)
++    ]
++
++
++def _rope_parameters(config) -> dict:
++    """gpt-oss's RoPE settings, whichever name this transformers version uses.
++
++    vLLM's ``gpt_oss.py`` reads ``config.rope_parameters``, but the field is called
++    ``rope_scaling`` on older transformers and the draft config is written from the
++    target's ``to_dict()``, so both spellings reach here. Falling through to an empty
++    dict would silently serve default (non-yarn) RoPE, which is a wrong rotation
++    rather than an error, so a missing theta raises.
++
++    Raises:
++        ValueError: if no RoPE parameters can be found at all.
++    """
++    params = getattr(config, "rope_parameters", None) or getattr(
++        config, "rope_scaling", None
++    )
++    params = dict(params) if params else {}
++    if "rope_theta" not in params:
++        theta = getattr(config, "rope_theta", None)
++        if theta is None:
++            raise ValueError(
++                "the draft config carries neither rope_parameters/rope_scaling with a "
++                "rope_theta nor a top-level rope_theta. Serving default RoPE instead "
++                "would be a WRONG ROTATION, which trains around and never transfers, "
++                "so this raises rather than guessing."
++            )
++        params["rope_theta"] = theta
++    # gpt-oss is yarn; gpt_oss.py hardcodes rope_type="yarn" for the same reason.
++    params.setdefault("rope_type", "yarn")
++    return params
++
++
++def _apply_sink(
++    out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor
++) -> torch.Tensor:
++    """Fold gpt-oss's learned attention sink into an already-merged attention output.
++
++    gpt-oss appends a per-head sink logit to the score row, softmaxes, and drops the
++    column (``modeling_gpt_oss_ss.GptOssSpecAdapterLayer.forward``). Algebraically the
++    sink is an extra term in the DENOMINATOR ONLY::
++
++        out = SUM_j exp(s_j) v_j / (SUM_j exp(s_j) + exp(sink))
++
++    so given the sink-free output and its log-sum-exp ``L = log SUM_j exp(s_j)``, the
++    corrected output is ``out * exp(L) / (exp(L) + exp(sink))``, i.e.::
++
++        out * sigmoid(L - sink)
++
++    which needs no max-subtraction: sigmoid is stable in both tails, and ``L = -inf``
++    (nothing to read, as during profiling) gives 0 rather than a NaN.
++
++    THE ORDER MATTERS AND IS THE WHOLE POINT. ``flash_attn_varlen_func`` accepts
++    ``s_aux=``, so handing the sink to the paged read *runs* -- and is wrong. It would
++    enter that partial's softmax and then be renormalised away by the merge. The sink
++    applies ONCE, to the COMBINED denominator, which is why this is called after
++    ``_merge_lse`` and never inside the paged read. The wrong version does not crash,
++    does not warn, and reads as an undertrained adapter.
++
++    Both claims are checked in float64 against the eager dense form, including the
++    sigmoid identity used here, by ``vllm_port/tests/test_gptoss_sink_merge.py``.
++
++    Args:
++        out: merged attention output, ``[num_tokens, num_heads, head_dim]``.
++        lse: its log-sum-exp, ``[num_tokens, num_heads]``, float32.
++        sinks: per-head sink logits, ``[num_heads]``.
++
++    Returns:
++        The sink-corrected output, in ``out``'s dtype.
++    """
++    acc = _acc_dtype(lse)
++    weight = torch.sigmoid(lse.to(acc) - sinks.to(acc).view(1, -1))
++    return (out.to(acc) * weight.unsqueeze(-1)).to(out.dtype)
++
++
++class DStreamerGptOssAdapterLayer(nn.Module):
++    """One adapter layer over MASK tokens, cross-attending a target layer's cache."""
++
++    def __init__(
++        self,
++        config,
++        target_layer_idx: int,
++        cache_config: CacheConfig | None = None,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.target_layer_idx = target_layer_idx
++        self.n_mask = 4  # overwritten by the proposer via set_n_mask
++        self.hidden_size = config.hidden_size
++        self.head_dim = getattr(config, "head_dim", None) or (
++            config.hidden_size // config.num_attention_heads
++        )
++
++        tp_size = get_tensor_model_parallel_world_size()
++        # num_kv_heads is fixed by the TARGET: this layer consumes the target's cache,
++        # so it must use the target's kv-head layout. adapter_q_heads is free, and
++        # equals num_key_value_heads in the trained checkpoint (8, so n_rep == 1).
++        self.total_num_kv_heads = config.num_key_value_heads
++        self.total_num_heads = (
++            getattr(config, "adapter_q_heads", None) or config.num_attention_heads
++        )
++        assert self.total_num_heads % self.total_num_kv_heads == 0, (
++            f"adapter_q_heads ({self.total_num_heads}) must be a multiple of the "
++            f"target's num_key_value_heads ({self.total_num_kv_heads})"
++        )
++        assert self.total_num_heads % tp_size == 0
++        self.num_heads = self.total_num_heads // tp_size
++        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
++        self.n_rep = self.num_heads // self.num_kv_heads
++        self.q_size = self.num_heads * self.head_dim
++        self.kv_size = self.num_kv_heads * self.head_dim
++        self.scaling = self.head_dim**-0.5
++
++        # BIAS IS TRUE ON gpt-oss, unlike Qwen3. The eager adapter reads
++        # config.attention_bias, and the trained checkpoint's tensor count settles it:
++        # 105 tensors over 8 layers is 13 per layer plus the final norm, and 13 only
++        # works as q/k/v/o weights + q/k/v/o BIASES + sinks + norm1 + norm2 + up + down.
++        attention_bias = getattr(config, "attention_bias", True)
++        self.qkv_proj = QKVParallelLinear(
++            self.hidden_size,
++            self.head_dim,
++            self.total_num_heads,
++            self.total_num_kv_heads,
++            bias=attention_bias,
++            quant_config=quant_config,
++            prefix=f"{prefix}.qkv_proj",
++        )
++        self.o_proj = RowParallelLinear(
++            self.total_num_heads * self.head_dim,
++            self.hidden_size,
++            bias=attention_bias,
++            quant_config=quant_config,
++            prefix=f"{prefix}.o_proj",
++        )
++
++        # THE ADAPTER'S OWN eps, from the trained code -- not the target's. See
++        # EAGER_ADAPTER_RMS_EPS.
++        eps = getattr(config, "adapter_rms_norm_eps", None)
++        if eps is None:
++            eps = EAGER_ADAPTER_RMS_EPS
++        self.input_layernorm = RMSNorm(self.hidden_size, eps=eps)
++        self.post_attention_layernorm = RMSNorm(self.hidden_size, eps=eps)
++
++        # Per-head attention sink, a parameter of the ADAPTER, trained with it. Sharded
++        # on heads like gpt_oss.GptOssAttention.sinks, and float32 because it is added
++        # in the log domain beside the LSEs. requires_grad=False matches gpt_oss.py:
++        # this is an inference parameter and there is no reason for autograd to see it
++        # inside the compiled region.
++        self.sinks = nn.Parameter(
++            torch.empty(self.num_heads, dtype=torch.float32), requires_grad=False
++        )
++
++        # UNGATED MLP: up -> SiLU -> down. Not SwiGLU, so there is no fused gate_up of
++        # width 2 * rank and no SiluAndMul.
++        rank = getattr(config, "adapter_mlp_rank", 256)
++        self.mlp_rank = rank
++        self.up_proj = ColumnParallelLinear(
++            self.hidden_size,
++            rank,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.up_proj",
++        )
++        self.down_proj = RowParallelLinear(
++            rank,
++            self.hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.down_proj",
++        )
++        self.act_fn = nn.SiLU()
++
++        # gpt-oss's yarn RoPE, built exactly as gpt_oss.GptOssAttention builds it
++        # (gpt_oss.py:108-124) rather than reimplemented: its convention splits head_dim
++        # in half and expects cos/sin of head_dim/2, and a wrong rotation is something
++        # an adapter trains around and never transfers.
++        rope_parameters = _rope_parameters(config)
++        self.rotary_emb = get_rope(
++            self.head_dim,
++            max_position=config.max_position_embeddings,
++            dtype=torch.float32,
++            rope_parameters=rope_parameters,
++            # True in gpt_oss.py, where it is a CLASS attribute on GptOssAttention
++            # (gpt_oss.py:92) rather than a config field -- so the getattr below
++            # normally takes its default. Read from the config anyway so a variant that
++            # does carry the field is honoured instead of overridden.
++            is_neox_style=getattr(config, "rope_is_neox_style", True),
++        )
++        # kv_sharing_target_layer_name is assigned by the proposer, the only place the
++        # target's layer names are known.
++        #
++        # NO per_layer_sliding_window, deliberately, even though the TARGET sets one on
++        # its even layers (gpt_oss.py:174). The adapter taps full-attention layers and
++        # must read the WHOLE prefix; a sliding window here would silently narrow the
++        # paged read to sliding_window tokens.
++        self.attn = Attention(
++            self.num_heads,
++            self.head_dim,
++            self.scaling,
++            num_kv_heads=self.num_kv_heads,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            prefix=f"{prefix}.attn",
++            attn_type=AttentionType.DECODER,
++        )
++
++    def _attend_split(self, q, k, v) -> torch.Tensor:
++        """Paged KV plus the local MASK block, merged, then the sink applied once.
++
++        Only the paged read is opaque; the local block, the merge and the sink are
++        ordinary tensor math so Inductor fuses them with the surrounding projections.
++        See ``qwen3_dstreamer.dstreamer_paged_attend`` for why the opaque region is kept
++        this small.
++        """
++        num_tokens = q.shape[0]
++        qh = q.view(num_tokens, self.num_heads, self.head_dim)
++        kh = k.view(num_tokens, self.num_kv_heads, self.head_dim)
++        vh = v.view(num_tokens, self.num_kv_heads, self.head_dim)
++
++        out_l, lse_l = _local_attend(qh, kh, vh, self.n_mask, self.scaling, self.n_rep)
++
++        out_p = torch.empty_like(qh)
++        lse_p = torch.empty(
++            (num_tokens, self.num_heads), dtype=torch.float32, device=qh.device
++        )
++        torch.ops.vllm.dstreamer_paged_attend(
++            q, out_p, lse_p, self.attn.layer_name,
++            self.n_mask, self.num_heads, self.head_dim, self.scaling,
++        )
++
++        merged = _merge_lse(out_p, lse_p, out_l, lse_l)
++        # The COMBINED log-denominator. logaddexp is exact and handles lse_p = -inf,
++        # which the paged op returns when there is no cache to read: the merge then
++        # reduces to the local term and this reduces to lse_l, with no branch in the
++        # graph.
++        # _acc_dtype, not .float(): a hard cast to float32 would DOWNCAST the float64
++        # inputs the parity tests use and silently cap the precision they are there to
++        # measure -- the same trap _merge_lse documents.
++        acc = _acc_dtype(lse_l)
++        lse = torch.logaddexp(lse_p.to(acc), lse_l.to(acc))
++        out = _apply_sink(merged, lse, self.sinks)
++        return out.reshape(num_tokens, self.num_heads * self.head_dim)
++
++    def forward(
++        self, positions: torch.Tensor, hidden_states: torch.Tensor
++    ) -> torch.Tensor:
++        residual = hidden_states
++        h = self.input_layernorm(hidden_states)
++
++        qkv, _ = self.qkv_proj(h)
++        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++        # No q_norm/k_norm on gpt-oss's adapter, unlike Qwen3's.
++        # MASK tokens rotate with their OWN positions. The target's cached K already
++        # carries RoPE from when the target wrote it and must not be rotated again --
++        # double-rotating is silent.
++        q, k = self.rotary_emb(positions, q, k)
++
++        # Both residuals come from the UN-normalised input, matching the eager forward:
++        #   x = hidden_states + o_proj(attn);  return x + down(act(up(norm2(x))))
++        h = residual + self.o_proj(self._attend_split(q, k, v))[0]
++        residual = h
++        h = self.post_attention_layernorm(h)
++        up, _ = self.up_proj(h)
++        return residual + self.down_proj(self.act_fn(up))[0]
++
++
++# See qwen3_dstreamer for why dynamic_arg_dims is explicit (this module also uses
++# `from __future__ import annotations`, so annotation-based inference finds nothing and
++# raises) and why compiling the adapter stack is not optional for a fair benchmark.
++_DS_DYNAMIC_DIMS = {"input_ids": 0, "positions": 0, "inputs_embeds": 0}
++
++
++def _maybe_compile(cls):
++    """Opt out with VLLM_DSTREAMER_DISABLE_COMPILE=1 -- an escape hatch, not a taste."""
++    if os.environ.get("VLLM_DSTREAMER_DISABLE_COMPILE", "0") == "1":
++        logger.warning(
++            "dstreamer: torch.compile DISABLED by VLLM_DSTREAMER_DISABLE_COMPILE=1. "
++            "The adapter stack will run in eager Python, which costs a large fraction "
++            "of the speedup. Do not benchmark against other drafters in this mode."
++        )
++        return cls
++    return support_torch_compile(dynamic_arg_dims=_DS_DYNAMIC_DIMS)(cls)
++
++
++@_maybe_compile
++class DStreamerGptOssModel(nn.Module):
++    """Embedding, the adapter stack, and a final norm. No target layers."""
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.speculative_config.draft_model_config.hf_config
++        self.config = config
++
++        n_adapter = getattr(config, "n_adapter_layers", DEFAULT_N_ADAPTER_LAYERS)
++        depth_map = getattr(config, "adapter_depth_map", None)
++        if not depth_map:
++            depth_map = default_depth_map(n_adapter, config)
++            logger.warning(
++                "dstreamer: no adapter_depth_map in the draft config; falling back to "
++                "the default full-attention map %s. If training used a different map "
++                "every adapter layer reads the WRONG depth's KV and acceptance "
++                "collapses with no error.",
++                depth_map,
++            )
++        assert len(depth_map) == n_adapter, (
++            f"adapter_depth_map {depth_map} length != n_adapter_layers {n_adapter}"
++        )
++        assert all(0 <= d < config.num_hidden_layers for d in depth_map), (
++            f"adapter_depth_map {depth_map} out of range for "
++            f"{config.num_hidden_layers} target layers"
++        )
++        # EVERY TAP MUST BE A FULL-ATTENTION LAYER. Checked against layer_types rather
++        # than against index parity: vLLM happens to derive the same split from
++        # `layer_idx % 2 == 0` (gpt_oss.py:174) and on gpt-oss-20b the trained taps are
++        # all odd, but parity is a coincidence of this config and not the contract.
++        # Tapping a sliding layer reads a 128-token window where training read the
++        # prefix, and nothing raises.
++        valid = full_kv_layer_indices(config)
++        bad = [d for d in depth_map if d not in valid]
++        if bad:
++            raise ValueError(
++                f"adapter_depth_map {list(depth_map)} taps layer(s) {bad} whose KV "
++                f"does not span the prefix. Valid taps: {valid}. On gpt-oss the "
++                f"sliding layers hold keys but only sliding_window="
++                f"{getattr(config, 'sliding_window', None)} of them, so a tap there "
++                f"silently reads a window instead of the prefix."
++            )
++        self.adapter_depth_map = list(depth_map)
++
++        self.embed_tokens = VocabParallelEmbedding(
++            config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
++        )
++        self.adapter_layers = nn.ModuleList(
++            [
++                DStreamerGptOssAdapterLayer(
++                    config,
++                    target_layer_idx=d,
++                    cache_config=vllm_config.cache_config,
++                    quant_config=vllm_config.quant_config,
++                    prefix=f"{prefix}.adapter_layers.{i}",
++                )
++                for i, d in enumerate(self.adapter_depth_map)
++            ]
++        )
++        eps = getattr(config, "adapter_rms_norm_eps", None) or EAGER_ADAPTER_RMS_EPS
++        self.adapter_norm = RMSNorm(config.hidden_size, eps=eps)
++
++    def set_n_mask(self, n_mask: int) -> None:
++        """n_mask belongs to the decode loop, not the checkpoint, so the proposer sets
++        it. The layers need it to split a flat token buffer per request."""
++        for layer in self.adapter_layers:
++            layer.n_mask = n_mask
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        h = (
++            inputs_embeds
++            if inputs_embeds is not None
++            else self.embed_input_ids(input_ids)
++        )
++        for layer in self.adapter_layers:
++            h = layer(positions, h)
++        return self.adapter_norm(h)
++
++
++class DStreamerGptOssForCausalLM(nn.Module):
++    """Draft model wrapper. Embedding and lm_head are shared with the target."""
++
++    packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.speculative_config.draft_model_config.hf_config
++        self.config = config
++        self.model = DStreamerGptOssModel(
++            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
++        )
++        self.lm_head = ParallelLMHead(
++            config.vocab_size,
++            config.hidden_size,
++            prefix=maybe_prefix(prefix, "lm_head"),
++        )
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++
++    def set_n_mask(self, n_mask: int) -> None:
++        self.model.set_n_mask(n_mask)
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        return self.model(input_ids, positions, inputs_embeds)
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def get_draft_kv_cache_layer_names(self) -> list[str]:
++        """Empty by construction: every adapter layer shares the target's cache."""
++        return []
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        """Bind the adapter checkpoint (adapter tensors only).
++
++        The converter has already renamed the eager checkpoint's modules onto this
++        model's names, so anything unrecognised here means the two disagree -- which is
++        raised rather than skipped, because an unbound adapter parameter stays randomly
++        initialised and shows up only as lost acceptance.
++
++        Returns:
++            The set of parameter names that were loaded.
++
++        Raises:
++            ValueError: if a checkpoint tensor has no home, or any adapter parameter
++                was left unloaded.
++        """
++        stacked = [(".q_proj", "q"), (".k_proj", "k"), (".v_proj", "v")]
++        params = dict(self.named_parameters())
++        tp_rank = get_tensor_model_parallel_rank()
++        loaded: set[str] = set()
++        for name, weight in weights:
++            if not name.startswith("model."):
++                name = "model." + name
++            # SINKS ARE SHARDED ON HEADS, like gpt_oss.py's own (gpt_oss.py:721-727).
++            # Handled before the stacked mapping because ".sinks" contains none of the
++            # projection substrings but does need a non-default loader.
++            if name.endswith(".sinks"):
++                if name not in params:
++                    raise ValueError(
++                        f"dstreamer: checkpoint has {name} but the model does not. "
++                        f"gpt-oss adapter layers carry a per-head sink; a Qwen3 "
++                        f"checkpoint does not, and vice versa."
++                    )
++                param = params[name]
++                per_rank = param.data.shape[0]
++                start = tp_rank * per_rank
++                param.data.copy_(weight.narrow(0, start, per_rank).to(param.dtype))
++                loaded.add(name)
++                continue
++            for src, shard_id in stacked:
++                if src not in name:
++                    continue
++                pname = name.replace(src, ".qkv_proj")
++                if pname not in params:
++                    raise ValueError(
++                        f"dstreamer: checkpoint tensor {name} maps to {pname}, which "
++                        f"the model does not have. Check n_adapter_layers and "
++                        f"adapter_q_heads against the checkpoint."
++                    )
++                param = params[pname]
++                param.weight_loader(param, weight, shard_id)
++                loaded.add(pname)
++                break
++            else:
++                if name not in params:
++                    raise ValueError(
++                        f"dstreamer: checkpoint tensor {name} has no parameter in the "
++                        f"model. The architecture does not match the checkpoint."
++                    )
++                param = params[name]
++                loader = getattr(param, "weight_loader", default_weight_loader)
++                loader(param, weight)
++                loaded.add(name)
++
++        expected = {
++            n
++            for n in params
++            if "adapter_layers." in n or n.endswith("adapter_norm.weight")
++        }
++        missing = expected - loaded
++        if missing:
++            raise ValueError(
++                f"dstreamer: {len(missing)} adapter parameter(s) were not loaded from "
++                f"the checkpoint, e.g. {sorted(missing)[:3]}. A randomly initialised "
++                f"adapter still runs and only shows up as lost acceptance."
++            )
++        logger.info("dstreamer: loaded %d gpt-oss adapter parameters", len(loaded))
++        return loaded
+diff --git a/vllm/model_executor/models/qwen3_dstreamer.py b/vllm/model_executor/models/qwen3_dstreamer.py
+new file mode 100644
+index 0000000..972fc2c
+--- /dev/null
++++ b/vllm/model_executor/models/qwen3_dstreamer.py
+@@ -0,0 +1,901 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
++# Portions adapted from vLLM (https://github.com/vllm-project/vllm), Copyright
++# contributors to the vLLM project, licensed under Apache-2.0; see ACKNOWLEDGEMENTS.
++"""dStreamer draft model.
++
++Adapter layers cross-attend into the *target's* KV cache at strided depths, rather
++than projecting their own K/V from the target's hidden states as EAGLE-3 and DFlash
++do. Each adapter layer therefore shares its target layer's cache and allocates no
++blocks of its own, and MASK tokens are never written to any cache.
++
++Adapter attention is computed as two attentions merged by log-sum-exp: a paged part
++over the target's cache and a dense part over the window's own MASK K/V. The merge
++is exact. It is servable by stock paged attention because the target-region mask is
++uniform across query rows (it is not a tree).
++"""
++
++from __future__ import annotations
++
++import os
++import re
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++from transformers import Qwen3Config
++
++from vllm.compilation.decorators import support_torch_compile
++from vllm.config import CacheConfig, VllmConfig
++from vllm.distributed import get_tensor_model_parallel_world_size
++from vllm.forward_context import get_forward_context
++from vllm.logger import init_logger
++from vllm.model_executor.layers.activation import SiluAndMul
++from vllm.model_executor.layers.attention import Attention
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    MergedColumnParallelLinear,
++    QKVParallelLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
++from vllm.model_executor.layers.rotary_embedding import get_rope
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.v1.attention.backend import AttentionType
++
++from .utils import maybe_prefix
++
++logger = init_logger(__name__)
++
++DEFAULT_N_ADAPTER_LAYERS = 8
++
++
++def default_depth_map(n_adapter_layers: int, n_target_layers: int) -> list[int]:
++    """Target depths the adapter layers read. Must match the training-side map."""
++    if n_adapter_layers <= 0:
++        return []
++    stride = max(1, n_target_layers // n_adapter_layers)
++    return [min(i * stride, n_target_layers - 1) for i in range(n_adapter_layers)]
++
++
++def dstreamer_target_attn_layer_name(
++    target_layer_idx: int, target_prefix: str = "model.layers"
++) -> str:
++    """Name of the target Attention module whose KV an adapter layer shares.
++
++    ``target_prefix`` is derived from the target's own layer names by the proposer,
++    since a multimodal target nests its language model.
++
++    Qwen3-shaped only. gpt-oss puts its attention at ``model.layers.N.attn.attn``
++    (gpt_oss.py:440), so this template resolves to a name that does not exist there --
++    prefer :func:`resolve_target_attn_layer_names`, which reads the target's real
++    layer names instead of predicting them.
++    """
++    return f"{target_prefix}.{target_layer_idx}.self_attn.attn"
++
++
++_LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
++
++
++def resolve_target_attn_layer_names(
++    depth_map: list[int], target_attn_layer_names: Iterable[str]
++) -> list[str]:
++    """Map adapter depths onto the target's ACTUAL attention layer names.
++
++    Derived from the target rather than templated, because the sub-module name differs
++    by architecture and getting it wrong is silent: an adapter layer wired to a name
++    that resolves to a different layer reads the wrong depth's KV, drafts fluently, and
++    accepts at chance. Qwen3 attention lives at ``model.layers.N.self_attn.attn``;
++    gpt-oss's at ``model.layers.N.attn.attn``. Predicting either one hardcodes an
++    architecture.
++
++    Args:
++        depth_map: target layer index per adapter layer.
++        target_attn_layer_names: every attention layer name the target registered.
++
++    Returns:
++        One name per entry in ``depth_map``, in order.
++
++    Raises:
++        ValueError: if a depth has no attention layer, or more than one, or if no name
++            carries a ``.layers.<i>.`` segment to key on.
++    """
++    by_idx: dict[int, list[str]] = {}
++    for name in target_attn_layer_names:
++        m = _LAYER_IDX_RE.search(name)
++        if m is not None:
++            by_idx.setdefault(int(m.group(1)), []).append(name)
++    if not by_idx:
++        raise ValueError(
++            f"none of the target's {len(list(target_attn_layer_names))} attention "
++            f"layer names contain a '.layers.<i>.' segment, so an adapter depth cannot "
++            f"be matched to a layer. Names: {sorted(target_attn_layer_names)[:3]}"
++        )
++    out = []
++    for i, d in enumerate(depth_map):
++        cand = sorted(by_idx.get(d, []))
++        if len(cand) != 1:
++            raise ValueError(
++                f"dstreamer adapter layer {i} reads target layer {d}, which has "
++                f"{len(cand)} attention modules {cand}. Exactly one is required: with "
++                f"none the depth map does not fit this target, and with several there "
++                f"is no way to tell which cache the adapter was trained against. "
++                f"Target layers present: {sorted(by_idx)}"
++            )
++        out.append(cand[0])
++    return out
++
++
++def _acc_dtype(t: torch.Tensor) -> torch.dtype:
++    """Softmax accumulation dtype: at least float32, never a downcast.
++
++    The eager adapter accumulates in float32 to match HF's eager attention. Using
++    ``.float()`` would also *lower* a float64 input, which silently caps the accuracy
++    of the float64 parity tests that gate this port.
++    """
++    return torch.promote_types(t.dtype, torch.float32)
++
++
++def _merge_lse(out_a, lse_a, out_b, lse_b):
++    """Exact recombination of two partial attentions; see merge_attn_states.
++
++    Rescaling by the row max is required: the paged part spans the whole sequence
++    and the local part only n_mask, so the log-denominators differ enough to
++    overflow exp().
++    """
++    m = torch.maximum(lse_a, lse_b)
++    wa = torch.exp(lse_a - m).unsqueeze(-1)
++    wb = torch.exp(lse_b - m).unsqueeze(-1)
++    # Combine in at least float32 for stability, then RETURN THE INPUT DTYPE. The
++    # weights come from float32 LSEs, so out(bf16) * wa(float32) silently promotes the
++    # result and the next linear fails with "expected mat1 and mat2 to have the same
++    # dtype". _acc_dtype rather than .float(), so a float64 parity test is not downcast.
++    acc = _acc_dtype(out_a)
++    merged = (out_a.to(acc) * wa + out_b.to(acc) * wb) / (wa + wb)
++    return merged.to(out_a.dtype)
++
++
++def _local_attend(qh, kh, vh, n_mask, scale, n_rep):
++    """Block-diagonal attention over each request's own n_mask MASK tokens.
++
++    Bidirectional within a block. Dense on purpose: n_mask is small, so one batched
++    matmul beats a varlen kernel launch, and it runs on CPU for the reference path.
++    """
++    num_tokens, n_heads, head_dim = qh.shape
++    n_kv_heads = kh.shape[1]
++
++    # EVERY VIEW DIMENSION IS EXPLICIT, INCLUDING dim 0. A -1 makes Inductor derive that
++    # dim by dividing the element count, and with num_tokens symbolic the divisor is an
++    # expression it cannot prove nonzero (ZeroDivisionError at num_tokens=1). Writing
++    # n_req as num_tokens // n_mask divides by a LITERAL, which is always safe, and
++    # leaves nothing for Inductor to infer.
++    n_req = num_tokens // n_mask
++    q = qh.view(n_req, n_mask, n_heads, head_dim).transpose(1, 2)
++    k = kh.view(n_req, n_mask, n_kv_heads, head_dim).transpose(1, 2)
++    v = vh.view(n_req, n_mask, n_kv_heads, head_dim).transpose(1, 2)
++    if n_rep > 1:
++        k = k.repeat_interleave(n_rep, dim=1)
++        v = v.repeat_interleave(n_rep, dim=1)
++    scores = torch.matmul(q, k.transpose(-1, -2)) * scale
++    acc = scores.to(_acc_dtype(scores))
++    lse = torch.logsumexp(acc, dim=-1)
++    out = torch.matmul(torch.softmax(acc, dim=-1).to(v.dtype), v)
++    out = out.transpose(1, 2).reshape(num_tokens, n_heads, head_dim)
++    lse = lse.transpose(1, 2).reshape(num_tokens, n_heads)
++    return out, lse
++
++
++def _split_kv_cache(kv_cache: torch.Tensor, head_dim: int):
++    """Split vLLM's packed KV cache into (key_cache, value_cache).
++
++    The cache is ONE tensor with K and V concatenated on the last dim, not a stacked
++    [2, ...] pair. Copied from the backend so the two cannot drift
++    (flash_attn.py: "(B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))"):
++
++        kv_cache            (num_blocks, num_kv_heads, block_size, 2 * head_dim)
++        after transpose     (num_blocks, block_size, num_kv_heads, 2 * head_dim)
++        after split         two of (num_blocks, block_size, num_kv_heads, head_dim)
++
++    Indexing kv_cache[0]/kv_cache[1] instead would read the first two BLOCKS as the key
++    and value caches. Nothing raises; the adapter just attends to unrelated memory.
++    """
++    return kv_cache.transpose(1, 2).split(head_dim, dim=-1)
++
++
++def _paged_attend(qh, kv_cache, attn_metadata, n_mask, scale):
++    """Attention of the MASK queries against the target's paged KV.
++
++    Uniform context length per request and no causal structure, so this is an
++    ordinary paged attention. flash-attn is used when available because it can
++    return the LSE the merge needs; otherwise the dense reference path runs.
++
++    THE QUERY BUFFER IS PADDED AND THE METADATA IS NOT. Under cudagraphs vLLM runs
++    the forward over a buffer padded up to a captured size, while block_table and
++    seq_lens describe only the real requests. A request count derived from qh.shape[0]
++    would build a cu_seqlens_q for the PADDED batch, which flash-attn rejects:
++
++        RuntimeError: mha_varlen_fwd ... block_table must have shape
++                      (batch_size, max_num_blocks_per_seq)
++
++    because it infers batch_size as cu_seqlens_q.numel() - 1. num_actual_tokens is the
++    authority for how much of the buffer is real -- vLLM's own backend slices
++    query[:num_actual_tokens] and writes output[:num_actual_tokens] for the same
++    reason (flash_attn.py). Under enforce_eager the two sizes coincide.
++    """
++    try:
++        from vllm.vllm_flash_attn import flash_attn_varlen_func
++    except ImportError:
++        return _paged_attend_reference(qh, kv_cache, attn_metadata, n_mask, scale)
++
++    # NO SYMBOLIC INTEGER ARITHMETIC IN HERE. Under torch.compile qh.shape[0] is a
++    # symbolic int, and mixing it with a Python int (e.g. `min(num_actual, total_q)`)
++    # makes the result symbolic too; `num_actual // n_mask` would then become a divisor
++    # Inductor cannot prove nonzero (ZeroDivisionError).
++    #
++    # num_actual_tokens is a plain Python int on the metadata, so keeping it that way
++    # leaves every shape here static per captured size, which is what cudagraphs want.
++    num_actual = getattr(attn_metadata, "num_actual_tokens", None)
++    if num_actual is None:
++        # Eager fallback only: no metadata to trust, so the buffer is all real.
++        num_actual = qh.shape[0]
++        n_req = num_actual // n_mask
++        cu_q = torch.arange(
++            0, (n_req + 1) * n_mask, n_mask, dtype=torch.int32, device=qh.device
++        )
++    else:
++        num_actual = int(num_actual)
++        assert num_actual % n_mask == 0, (
++            f"num_actual_tokens {num_actual} is not a multiple of n_mask {n_mask}; "
++            f"the drafter lays out exactly n_mask query rows per request."
++        )
++        n_req = num_actual // n_mask
++        # query_start_loc IS cu_seqlens_q: the proposer builds it as
++        # arange[:batch_size+1] * n_mask (set_inputs_first_pass), outside the graph.
++        # Reusing it avoids an in-graph arange and cannot disagree with block_table.
++        cu_q = attn_metadata.query_start_loc[: n_req + 1]
++
++    # WINDOWED CONTEXT READ, opt-in. window_size=(left, right): flash-attn places varlen
++    # queries bottom-right, so MASK row j sits at key position seq_len - n_mask + j;
++    # left = W - 1 lets the last row reach exactly the last W context tokens, and right
++    # = n_mask keeps the earlier rows able to see the frontier. When _DS_DRAFT_WINDOW ==
++    # 0 the kwarg is NOT passed and the call is identical to the full-read path. The
++    # window must match _paged_attend_reference's definition; see
++    # vllm_port/tests/test_draft_window.py.
++    flash_extra = {}
++    if _DS_DRAFT_WINDOW > 0:
++        flash_extra["window_size"] = (_DS_DRAFT_WINDOW - 1, n_mask)
++
++    total_q = qh.shape[0]
++    key_cache, value_cache = _split_kv_cache(kv_cache, qh.shape[-1])
++    # Sliced to the SAME request count as cu_seqlens_q. All three must agree or
++    # flash-attn rejects the call.
++    block_table = attn_metadata.block_table[:n_req]
++    seqused_k = attn_metadata.seq_lens[:n_req]
++    out, lse = flash_attn_varlen_func(
++        q=qh[:num_actual],
++        k=key_cache,
++        v=value_cache,
++        cu_seqlens_q=cu_q,
++        seqused_k=seqused_k,
++        max_seqlen_q=n_mask,
++        max_seqlen_k=attn_metadata.max_seq_len,
++        softmax_scale=scale,
++        causal=False,
++        block_table=block_table,
++        return_softmax_lse=True,
++        **flash_extra,
++    )
++    # flash-attn returns the LSE as (n_heads, n_tokens) in some versions and
++    # (n_tokens, n_heads) in others; normalise to the latter, which the merge expects.
++    if lse.shape == (qh.shape[1], num_actual):
++        lse = lse.transpose(0, 1)
++    if num_actual == total_q:
++        return out, lse
++    # Pad back to the buffer's size so the caller's reshape and the LSE merge see the
++    # shape they expect. The padded rows are never sampled; zeros keep the merge finite.
++    out_full = torch.zeros_like(qh)
++    lse_full = torch.zeros((total_q, lse.shape[1]), dtype=lse.dtype, device=lse.device)
++    out_full[:num_actual] = out
++    lse_full[:num_actual] = lse
++    return out_full, lse_full
++
++
++def _paged_attend_reference(qh, kv_cache, attn_metadata, n_mask, scale):
++    """Dense fallback: gather each sequence's K/V from its blocks, then attend.
++
++    Correctness only -- used to validate acceptance where flash-attn is absent and
++    to diff the fast path against. Never a serving path.
++    """
++    key_cache, value_cache = _split_kv_cache(kv_cache, qh.shape[-1])
++    block_size = key_cache.shape[1]
++    num_tokens, n_heads, _ = qh.shape
++    outs, lses = [], []
++    # NOT COMPILE-SAFE, and not required to be: a Python range() over a symbolic dim
++    # would specialize or fail under torch.compile. This path runs only when the
++    # flash-attn extension is absent, i.e. the CPU tests -- on GPU _paged_attend always
++    # takes the flash branch. Keep it out of any compiled region.
++    for r in range(num_tokens // n_mask):
++        seq_len = int(attn_metadata.seq_lens[r])
++        # Opt-in local window: attend only the last _DS_DRAFT_WINDOW context tokens.
++        # This is the definition the flash path must match; keep them in lockstep.
++        lo = max(0, seq_len - _DS_DRAFT_WINDOW) if _DS_DRAFT_WINDOW > 0 else 0
++        idx = torch.arange(lo, seq_len, device=qh.device)
++        blocks = attn_metadata.block_table[r][idx // block_size]
++        offs = idx % block_size
++        k = key_cache[blocks, offs]
++        v = value_cache[blocks, offs]
++        n_rep = n_heads // k.shape[1]
++        if n_rep > 1:
++            k = k.repeat_interleave(n_rep, dim=1)
++            v = v.repeat_interleave(n_rep, dim=1)
++        q = qh[r * n_mask : (r + 1) * n_mask]
++        scores = torch.einsum("qhd,khd->hqk", q, k) * scale
++        acc = scores.to(_acc_dtype(scores))
++        lse = torch.logsumexp(acc, dim=-1)
++        probs = torch.softmax(acc, dim=-1).to(v.dtype)
++        outs.append(torch.einsum("hqk,khd->qhd", probs, v))
++        lses.append(lse.transpose(0, 1))
++    return torch.cat(outs, dim=0), torch.cat(lses, dim=0)
++
++
++# Logged once PER STATE, not once overall: the profiling dummy run legitimately sees
++# ctx_metadata=None, and a single global flag would let that call consume the only log.
++# DIAGNOSTICS ARE OFF BY DEFAULT, because they live inside a torch.compile'd region:
++# a `global` read, a logger call and a `.item()` in the layer forward all break the
++# graph, and a one-shot flag that flips from False to True forces a recompile. They
++# report an adapter that attends to nothing or reads a wrong KV layout, behind a switch:
++#
++#     VLLM_DSTREAMER_DEBUG=1
++#
++# Turn them on when acceptance looks wrong; leave them off when measuring.
++_DS_DEBUG = os.environ.get("VLLM_DSTREAMER_DEBUG", "0") == "1"
++
++# OPT-IN LOCAL WINDOW ON THE CONTEXT READ. The adapter drafts n_mask-1 tokens ahead, so
++# the most recent context carries most of the signal; the full read over the target's
++# KV at every adapter depth is O(context) and dominates the draft on long generations.
++# Capping the read to the last W context tokens makes it O(W) -- constant in total
++# context -- while KEEPING the zero-draft-KV property (still reading the target's
++# cache, just a suffix of it). Only the paged CONTEXT read is windowed; the local
++# n_mask x n_mask MASK block is untouched.
++#
++# 0 DISABLES IT and the code below is identical to the full-read path. An adapter
++# trained on a full read sees a distribution shift under a window, so acceptance
++# depends on W.
++_DS_DRAFT_WINDOW = int(os.environ.get("DS_DRAFT_WINDOW", "0") or "0")
++
++_ATTEND_STATES_LOGGED: set[str] = set()
++
++
++def _log_attend_state_once(layer_name, ctx_metadata) -> None:
++    """Report what the adapter can see, once for each distinct situation.
++
++    ctx_metadata None during profiling is expected. None during generation means the
++    adapter reads no target KV and every draft is garbage. The two are indistinguishable
++    from inside the layer, so both are reported and the timestamps disambiguate them.
++    """
++    state = "dict" if isinstance(ctx_metadata, dict) else type(ctx_metadata).__name__
++    if not _DS_DEBUG:
++        return
++    if state in _ATTEND_STATES_LOGGED:
++        return
++    _ATTEND_STATES_LOGGED.add(state)
++    if isinstance(ctx_metadata, dict):
++        keys = sorted(ctx_metadata)
++        logger.warning(
++            "dstreamer: _attend_split ctx=dict(%d) has_layer=%s keys=%s",
++            len(keys),
++            layer_name in ctx_metadata,
++            keys[:3],
++        )
++    else:
++        logger.warning(
++            "dstreamer: _attend_split ctx_metadata is %s (not a dict) for %s. "
++            "Harmless during profiling; during generation it means the adapter "
++            "attends to NOTHING and acceptance is exactly zero.",
++            state,
++            layer_name,
++        )
++
++
++_PAGED_STATES_LOGGED: set[tuple] = set()
++_DS_DEBUG_MIN_SEQ = int(os.environ.get("VLLM_DSTREAMER_DEBUG_MIN_SEQ", "64"))
++
++
++def _log_paged_path_once(layer_name, kv_cache, attn_metadata) -> None:
++    """Report which paged path runs and what the adapter reads, once per STATE.
++
++    The reference path is far slower than flash-attn, so a run that silently took
++    it would give a meaningless latency number. And an all-zero KV cache or a zero
++    seq_len means the adapter is attending to nothing.
++
++    KEYED ON (nonzero, seq_lens[0]), NOT FIRED ONCE. The warmup dummy run reaches this
++    first, with an empty cache and seq_lens pinned to max_model_len; a fire-once log
++    would report only that call, and its empty cache reads exactly like a broken
++    adapter. Keying on the state gives the dummy and the real call separate entries;
++    the cap keeps a long run from spamming.
++    """
++    if not _DS_DEBUG:
++        return
++    k = kv_cache if kv_cache is not None and kv_cache.numel() else None
++    nonzero = bool(k.any().item()) if k is not None and k.numel() else None
++    seq0 = int(attn_metadata.seq_lens[0]) if attn_metadata.seq_lens.numel() else -1
++    # GATED ON CONTEXT LENGTH, NOT RACED WITH A CAP. Warmup and profiling reach this
++    # first with short sequences, and any budget keyed on occurrence -- fire-once,
++    # first-N, N-distinct -- would be spent there before a real prompt arrives.
++    # Requiring seq_lens >= this makes warmup unable to qualify, so the interesting
++    # regime cannot be crowded out. VLLM_DSTREAMER_DEBUG_MIN_SEQ=0 shows every call.
++    if seq0 < _DS_DEBUG_MIN_SEQ:
++        return
++    key = (nonzero, seq0 // 16)
++    if key in _PAGED_STATES_LOGGED or len(_PAGED_STATES_LOGGED) >= 8:
++        return
++    _PAGED_STATES_LOGGED.add(key)
++    try:
++        from vllm.vllm_flash_attn import flash_attn_varlen_func  # noqa: F401
++
++        path = "flash_attn_varlen_func"
++    except ImportError:
++        path = "DENSE REFERENCE (slow; correctness only)"
++    # WARNING, not INFO: benchmark_vllm_vs_dflash.sh filters the engine's output
++    # through its own grep before the terminal, keyed on a fixed pattern list plus
++    # WARNING|ERROR. An INFO diagnostic lands only in the per-arm log file.
++    logger.warning(
++        "dstreamer: paged path=%s layer=%s kv_cache=%s nonzero=%s seq_lens[:4]=%s "
++        "block_table=%s rows[:2,:6]=%s",
++        path,
++        layer_name,
++        tuple(k.shape) if k is not None else None,
++        nonzero,
++        attn_metadata.seq_lens[:4].tolist(),
++        tuple(attn_metadata.block_table.shape),
++        attn_metadata.block_table[:2, :6].tolist(),
++    )
++
++
++def dstreamer_paged_attend(
++    query: torch.Tensor,
++    out: torch.Tensor,
++    lse: torch.Tensor,
++    layer_name: str,
++    n_mask: int,
++    num_heads: int,
++    head_dim: int,
++    scale: float,
++) -> None:
++    """ONLY the paged read of the target's KV. Everything else stays in the graph.
++
++    THE OPAQUE REGION IS AS SMALL AS IT CAN BE. Only the paged read needs to be
++    opaque: it reads attention metadata (block table, seq_lens, num_actual_tokens) and
++    calls flash-attn, and captured into a cudagraph that metadata would be replayed
++    stale. The local MASK block and the log-sum-exp merge are pure tensor math on fixed
++    shapes and belong in the traced graph, where Inductor fuses their many small
++    elementwise and matmul kernels; behind the op they would run as unfused eager
++    launches in every layer.
++
++    WHEN THERE IS NO CACHE TO READ, lse IS SET TO -inf RATHER THAN BRANCHING. The merge
++    then reduces to the local term exactly -- exp(-inf - m) = 0 -- so profiling runs
++    and ragged token counts need no special case in the compiled graph, and the graph
++    has no data-dependent control flow. lse_local is always finite because the local
++    block always has at least one key, so 0/0 cannot arise.
++    """
++    from vllm.model_executor.layers.attention.attention import get_attention_context
++
++    num_tokens = query.shape[0]
++    qh = query.view(num_tokens, num_heads, head_dim)
++
++    fwd = get_forward_context()
++    ctx_metadata = fwd.attn_metadata
++    if _DS_DEBUG:
++        _log_attend_state_once(layer_name, ctx_metadata)
++    attn_metadata = (
++        ctx_metadata.get(layer_name) if isinstance(ctx_metadata, dict) else ctx_metadata
++    )
++
++    no_context = attn_metadata is None or num_tokens % n_mask != 0
++    if attn_metadata is None and isinstance(ctx_metadata, dict):
++        # A dict that merely LACKS this layer means it was left out of the drafter's
++        # attention groups, so the adapter never reads the target's KV and drafts from
++        # MASK embeddings alone -- fluent proposals, no acceptance, no error. Not the
++        # same as profiling, and must not be silently tolerated.
++        raise RuntimeError(
++            f"dstreamer: no attention metadata for {layer_name}. The forward "
++            f"context holds {len(ctx_metadata)} entries "
++            f"({sorted(ctx_metadata)[:3]}...), so this is real "
++            f"inference, not profiling. Check that DStreamerProposer."
++            f"initialize_attn_backend placed it in an attention group."
++        )
++    if no_context:
++        out.zero_()
++        lse.fill_(float("-inf"))
++        return
++
++    _, attn_layer, _, _ = get_attention_context(layer_name)
++    kv_cache = attn_layer.kv_cache
++    if _DS_DEBUG:
++        _log_paged_path_once(layer_name, kv_cache, attn_metadata)
++    out_p, lse_p = _paged_attend(qh, kv_cache, attn_metadata, n_mask, scale)
++    out.copy_(out_p)
++    lse.copy_(lse_p)
++
++
++def dstreamer_paged_attend_fake(
++    query: torch.Tensor,
++    out: torch.Tensor,
++    lse: torch.Tensor,
++    layer_name: str,
++    n_mask: int,
++    num_heads: int,
++    head_dim: int,
++    scale: float,
++) -> None:
++    return
++
++
++direct_register_custom_op(
++    op_name="dstreamer_paged_attend",
++    op_func=dstreamer_paged_attend,
++    mutates_args=["out", "lse"],
++    fake_impl=dstreamer_paged_attend_fake,
++)
++
++
++class DStreamerAdapterLayer(nn.Module):
++    """One adapter layer. Touches no target parameter.
++
++    The only target information entering the layer is the target's KV at
++    ``target_layer_idx``, read through a KV-sharing Attention.
++    """
++
++    def __init__(
++        self,
++        config: Qwen3Config,
++        target_layer_idx: int,
++        cache_config: CacheConfig | None = None,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.target_layer_idx = target_layer_idx
++        self.n_mask = 4  # overwritten by the proposer via set_n_mask
++        self.hidden_size = config.hidden_size
++        self.head_dim = getattr(config, "head_dim", None) or (
++            config.hidden_size // config.num_attention_heads
++        )
++
++        tp_size = get_tensor_model_parallel_world_size()
++        # num_kv_heads is fixed by the target: this layer consumes the target's
++        # cache, so it must use the target's kv-head layout. adapter_q_heads is
++        # free, and equals num_key_value_heads in the shipped adapter (n_rep == 1).
++        self.total_num_kv_heads = config.num_key_value_heads
++        self.total_num_heads = (
++            getattr(config, "adapter_q_heads", None) or config.num_attention_heads
++        )
++        assert self.total_num_heads % self.total_num_kv_heads == 0, (
++            f"adapter_q_heads ({self.total_num_heads}) must be a multiple of the "
++            f"target's num_key_value_heads ({self.total_num_kv_heads})"
++        )
++        assert self.total_num_heads % tp_size == 0
++        self.num_heads = self.total_num_heads // tp_size
++        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
++        self.n_rep = self.num_heads // self.num_kv_heads
++        self.q_size = self.num_heads * self.head_dim
++        self.kv_size = self.num_kv_heads * self.head_dim
++        self.scaling = self.head_dim**-0.5
++
++        attention_bias = getattr(config, "attention_bias", False)
++        self.qkv_proj = QKVParallelLinear(
++            self.hidden_size,
++            self.head_dim,
++            self.total_num_heads,
++            self.total_num_kv_heads,
++            bias=attention_bias,
++            quant_config=quant_config,
++            prefix=f"{prefix}.qkv_proj",
++        )
++        self.o_proj = RowParallelLinear(
++            self.total_num_heads * self.head_dim,
++            self.hidden_size,
++            bias=attention_bias,
++            quant_config=quant_config,
++            prefix=f"{prefix}.o_proj",
++        )
++        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
++        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
++        self.input_layernorm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
++        self.post_attention_layernorm = RMSNorm(
++            self.hidden_size, eps=config.rms_norm_eps
++        )
++
++        rank = getattr(config, "adapter_mlp_rank", 1024)
++        self.mlp_rank = rank
++        self.gate_up_proj = MergedColumnParallelLinear(
++            self.hidden_size,
++            [rank] * 2,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.gate_up_proj",
++        )
++        self.down_proj = RowParallelLinear(
++            rank,
++            self.hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.down_proj",
++        )
++        self.act_fn = SiluAndMul()
++        self.rotary_emb = get_rope(
++            self.head_dim,
++            max_position=getattr(config, "max_position_embeddings", 32768),
++            is_neox_style=getattr(config, "is_neox_style", True),
++            rope_parameters=config.rope_parameters,
++        )
++        # kv_sharing_target_layer_name is assigned by the proposer, which is the
++        # only place the target's layer-name prefix is known.
++        self.attn = Attention(
++            self.num_heads,
++            self.head_dim,
++            self.scaling,
++            num_kv_heads=self.num_kv_heads,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            prefix=f"{prefix}.attn",
++            attn_type=AttentionType.DECODER,
++        )
++
++    def _attend_split(self, q, k, v) -> torch.Tensor:
++        """Target's paged KV plus the local MASK block, merged by log-sum-exp.
++
++        Only the paged read is behind a custom op. The local block and the merge are
++        ordinary tensor math here, so Inductor fuses them with the surrounding
++        projections instead of issuing them as separate eager kernels.
++        """
++        num_tokens = q.shape[0]
++        qh = q.view(num_tokens, self.num_heads, self.head_dim)
++        kh = k.view(num_tokens, self.num_kv_heads, self.head_dim)
++        vh = v.view(num_tokens, self.num_kv_heads, self.head_dim)
++
++        # Compiled and fusable.
++        out_l, lse_l = _local_attend(qh, kh, vh, self.n_mask, self.scaling, self.n_rep)
++
++        # Opaque: reads attention metadata and calls flash-attn.
++        out_p = torch.empty_like(qh)
++        lse_p = torch.empty(
++            (num_tokens, self.num_heads), dtype=torch.float32, device=qh.device
++        )
++        torch.ops.vllm.dstreamer_paged_attend(
++            q, out_p, lse_p, self.attn.layer_name,
++            self.n_mask, self.num_heads, self.head_dim, self.scaling,
++        )
++
++        # Compiled and fusable. -inf from the op makes this reduce to out_l exactly when
++        # there was no cache to read, so no branch is needed and the graph stays
++        # data-independent.
++        return _merge_lse(out_p, lse_p, out_l, lse_l).reshape(
++            num_tokens, self.num_heads * self.head_dim
++        )
++
++    def forward(
++        self, positions: torch.Tensor, hidden_states: torch.Tensor
++    ) -> torch.Tensor:
++        residual = hidden_states
++        h = self.input_layernorm(hidden_states)
++
++        qkv, _ = self.qkv_proj(h)
++        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++        q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(q.shape)
++        k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(k.shape)
++        # MASK tokens rotate with their own positions. The target's cached K is
++        # already rotated and must not be rotated again.
++        q, k = self.rotary_emb(positions, q, k)
++
++        h = residual + self.o_proj(self._attend_split(q, k, v))[0]
++        residual = h
++        h = self.post_attention_layernorm(h)
++        gate_up, _ = self.gate_up_proj(h)
++        return residual + self.down_proj(self.act_fn(gate_up))[0]
++
++
++
++# TORCH.COMPILE FOR THE ADAPTER STACK.
++#
++# Without this the drafter runs as interpreted Python -- every adapter layer's module
++# calls, layernorms, projections, RoPE, two attentions and an LSE merge, every single
++# draft window. The other drafters in the tree are decorated the same way
++# (qwen3_dflash.py, laguna_dflash.py, llama_eagle3.py, qwen3_next_mtp.py), so a
++# comparison against them needs the adapter stack compiled too.
++#
++# dynamic_arg_dims IS PASSED EXPLICITLY, and must be. The decorator infers dynamic
++# dims by comparing each parameter's annotation against real type objects
++# (torch.Tensor, torch.Tensor | None, ...) -- see decorators.py. This module uses
++# `from __future__ import annotations`, so every annotation is a STRING, nothing
++# matches, and inference would find no dynamic dimensions and raise:
++#     ValueError: No dynamic dimensions found in the forward method of ...
++# The other draft models can rely on inference because none of them import
++# `annotations` from __future__.
++_DS_DYNAMIC_DIMS = {"input_ids": 0, "positions": 0, "inputs_embeds": 0}
++
++
++def _maybe_compile(cls):
++    """Opt out with VLLM_DSTREAMER_DISABLE_COMPILE=1.
++
++    An escape hatch, not a preference: a compile failure should leave a way to
++    benchmark and serve rather than blocking both.
++    """
++    if os.environ.get("VLLM_DSTREAMER_DISABLE_COMPILE", "0") == "1":
++        logger.warning(
++            "dstreamer: torch.compile DISABLED by VLLM_DSTREAMER_DISABLE_COMPILE=1. "
++            "The adapter stack will run in eager Python, which costs a large fraction "
++            "of the speedup. Do not benchmark against other drafters in this mode."
++        )
++        return cls
++    return support_torch_compile(dynamic_arg_dims=_DS_DYNAMIC_DIMS)(cls)
++
++
++@_maybe_compile
++class DStreamerQwen3Model(nn.Module):
++    """Embedding, the adapter stack, and a final norm. No target layers."""
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.speculative_config.draft_model_config.hf_config
++        self.config = config
++
++        n_adapter = getattr(config, "n_adapter_layers", DEFAULT_N_ADAPTER_LAYERS)
++        depth_map = getattr(config, "adapter_depth_map", None) or default_depth_map(
++            n_adapter, config.num_hidden_layers
++        )
++        assert len(depth_map) == n_adapter, (
++            f"adapter_depth_map {depth_map} length != n_adapter_layers {n_adapter}"
++        )
++        assert all(0 <= d < config.num_hidden_layers for d in depth_map), (
++            f"adapter_depth_map {depth_map} out of range for "
++            f"{config.num_hidden_layers} target layers"
++        )
++        self.adapter_depth_map = list(depth_map)
++
++        self.embed_tokens = VocabParallelEmbedding(
++            config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
++        )
++        self.adapter_layers = nn.ModuleList(
++            [
++                DStreamerAdapterLayer(
++                    config,
++                    target_layer_idx=d,
++                    cache_config=vllm_config.cache_config,
++                    quant_config=vllm_config.quant_config,
++                    prefix=f"{prefix}.adapter_layers.{i}",
++                )
++                for i, d in enumerate(self.adapter_depth_map)
++            ]
++        )
++        self.adapter_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++
++    def set_n_mask(self, n_mask: int) -> None:
++        """n_mask belongs to the decode loop, not the checkpoint, so the proposer
++        sets it. The layers need it to split a flat token buffer per request."""
++        for layer in self.adapter_layers:
++            layer.n_mask = n_mask
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        h = (
++            inputs_embeds
++            if inputs_embeds is not None
++            else self.embed_input_ids(input_ids)
++        )
++        for layer in self.adapter_layers:
++            h = layer(positions, h)
++        return self.adapter_norm(h)
++
++
++class DStreamerQwen3ForCausalLM(nn.Module):
++    """Draft model wrapper. Embedding and lm_head are shared with the target."""
++
++    packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.speculative_config.draft_model_config.hf_config
++        self.config = config
++        self.model = DStreamerQwen3Model(
++            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
++        )
++        self.lm_head = ParallelLMHead(
++            config.vocab_size,
++            config.hidden_size,
++            prefix=maybe_prefix(prefix, "lm_head"),
++        )
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++
++    def set_n_mask(self, n_mask: int) -> None:
++        self.model.set_n_mask(n_mask)
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        return self.model(input_ids, positions, inputs_embeds)
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def get_draft_kv_cache_layer_names(self) -> list[str]:
++        """Empty by construction: every adapter layer shares the target's cache."""
++        return []
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        """Bind the adapter checkpoint (adapter tensors only).
++
++        Raises:
++            ValueError: if a checkpoint tensor has no home, or if any adapter
++                parameter was left unloaded.
++
++        Returns:
++            The set of parameter names that were loaded.
++        """
++        stacked = [(".q_proj", "q"), (".k_proj", "k"), (".v_proj", "v")]
++        params = dict(self.named_parameters())
++        loaded: set[str] = set()
++        for name, weight in weights:
++            if not name.startswith("model."):
++                name = "model." + name
++            for src, shard_id in stacked:
++                if src not in name:
++                    continue
++                pname = name.replace(src, ".qkv_proj")
++                if pname not in params:
++                    raise ValueError(
++                        f"dstreamer: checkpoint tensor {name} maps to {pname}, which "
++                        f"the model does not have. Check n_adapter_layers and "
++                        f"adapter_q_heads against the checkpoint."
++                    )
++                param = params[pname]
++                param.weight_loader(param, weight, shard_id)
++                loaded.add(pname)
++                break
++            else:
++                if name not in params:
++                    raise ValueError(
++                        f"dstreamer: checkpoint tensor {name} has no parameter in the "
++                        f"model. The architecture does not match the checkpoint."
++                    )
++                param = params[name]
++                loader = getattr(param, "weight_loader", default_weight_loader)
++                loader(param, weight)
++                loaded.add(name)
++
++        # Every adapter parameter must be written. Left unbound it stays randomly
++        # initialised and the drafter behaves like an untrained one; the only
++        # symptom is lost acceptance -- no crash, no wrong output.
++        expected = {
++            n
++            for n in params
++            if "adapter_layers." in n or n.endswith("adapter_norm.weight")
++        }
++        missing = expected - loaded
++        if missing:
++            raise ValueError(
++                f"dstreamer: {len(missing)} adapter parameter(s) were not loaded from "
++                f"the checkpoint, e.g. {sorted(missing)[:3]}. A randomly initialised "
++                f"adapter still runs and only shows up as lost acceptance."
++            )
++        logger.info("dstreamer: loaded %d adapter parameters", len(loaded))
++        return loaded
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index 05af1e0..0d93a0d 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -604,6 +604,15 @@ _SPECULATIVE_DECODING_MODELS = {
+     "EagleLlama4ForCausalLM": ("llama4_eagle", "EagleLlama4ForCausalLM"),
+     "EagleMiniCPMForCausalLM": ("minicpm_eagle", "EagleMiniCPMForCausalLM"),
+     "DFlashDraftModel": ("qwen3_dflash", "DFlashQwen3ForCausalLM"),
++    # dStreamer: adapter layers that cross-attend into the TARGET's KV cache and
++    # allocate no cache of their own (see qwen3_dstreamer.py).
++    "DStreamerDraftModel": ("qwen3_dstreamer", "DStreamerQwen3ForCausalLM"),
++    # The gpt-oss variant is a SEPARATE architecture name, not a config flag on the
++    # one above: the two adapters differ in their MLP (gated vs not), their norms
++    # (per-head q/k norms vs none), their biases, and gpt-oss's attention sinks.
++    # Dispatching on the name means a checkpoint pointed at the wrong entry fails to
++    # load rather than loading into a model whose shapes happen to fit.
++    "DStreamerGptOssDraftModel": ("gptoss_dstreamer", "DStreamerGptOssForCausalLM"),
+     "DFlash2DraftModel": ("qwen3_dflash2", "DFlash2Qwen3ForCausalLM"),
+     # Muse Glimmer's DFlash draft head, reusing the generic qwen3_dflash
+     # implementation. EAGLEConfig rewrites a dflash draft's architecture to
+diff --git a/vllm/v1/spec_decode/dstreamer.py b/vllm/v1/spec_decode/dstreamer.py
+new file mode 100644
+index 0000000..8e2b476
+--- /dev/null
++++ b/vllm/v1/spec_decode/dstreamer.py
+@@ -0,0 +1,475 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
++# Portions adapted from vLLM (https://github.com/vllm-project/vllm), Copyright
++# contributors to the vLLM project, licensed under Apache-2.0; see ACKNOWLEDGEMENTS.
++"""dStreamer proposer: n_mask MASK queries per request over the target's paged KV.
++
++Unlike DFlash and EAGLE-3, the adapter consumes the target's KV cache rather than
++its hidden states, so it allocates no cache of its own and its attention layers
++belong to the target's KV cache group.
++
++Two window quantities are easy to get wrong and are silent when wrong, because
++every failure mode here costs acceptance rather than correctness (the verify path
++is pure base model):
++
++* ``num_speculative_tokens`` is ``window_size - 1``, not ``n_mask``. The eager loop
++  discards MASK slot 0's logits, so n_mask=4 rows yield 3 usable drafts.
++* The adapter's context length is the *post-acceptance* sequence length. vLLM writes
++  all K verify positions to the cache and the rejected ones remain there, so
++  ``num_rejected_tokens_gpu`` must be subtracted.
++
++Both are asserted against the eager loop in
++vllm_port/tests/test_bookkeeping_sim.py.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++
++import torch
++import torch.nn as nn
++from typing_extensions import override
++
++from vllm.config import VllmConfig, get_layers_from_vllm_config
++from vllm.logger import init_logger
++from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
++from vllm.model_executor.models.qwen3_dstreamer import (
++    resolve_target_attn_layer_names,
++)
++from vllm.v1.attention.backend import CommonAttentionMetadata
++from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
++from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
++from vllm.v1.spec_decode.utils import PADDING_SLOT_ID
++from vllm.v1.worker.utils import AttentionGroup
++
++logger = init_logger(__name__)
++
++
++class DStreamerProposer(SpecDecodeBaseProposer):
++    def __init__(self, vllm_config: VllmConfig, device: torch.device, runner=None):
++        assert vllm_config.speculative_config is not None
++        assert vllm_config.speculative_config.method == "dstreamer"
++        super().__init__(
++            vllm_config=vllm_config,
++            device=device,
++            # The adapter reads the target's KV, not its hidden states.
++            pass_hidden_states_to_model=False,
++            runner=runner,
++        )
++        cfg = self.dstreamer_config
++        self.n_mask = int(cfg.get("n_mask", 4))
++        self.window_size = int(cfg.get("window_size", 4))
++        # The base class already resolved the MASK token in
++        # _init_parallel_drafting_params (it accepts a top-level mask_token_id among
++        # other names). Reuse its value rather than keeping a second source of truth --
++        # if the two ever disagreed, the drafter would embed a different token than the
++        # scheduler reserved slots for, and only acceptance would show it.
++        self.mask_token_id = int(self.parallel_drafting_token_id)
++        nested = cfg.get("mask_token_id")
++        if nested is not None and int(nested) != self.mask_token_id:
++            raise ValueError(
++                f"dstreamer_config.mask_token_id={nested} disagrees with the config's "
++                f"top-level mask_token_id={self.mask_token_id}. Regenerate the draft "
++                f"directory with scripts/convert_adapter_to_vllm.py."
++            )
++        assert self.num_speculative_tokens == self.window_size - 1, (
++            f"num_speculative_tokens ({self.num_speculative_tokens}) must equal "
++            f"window_size - 1 ({self.window_size - 1}): the verify pass runs one "
++            f"bonus plus (K-1) drafted queries, and MASK slot 0 is discarded."
++        )
++        # Only MASK tokens are queries; all context comes from the target's cache.
++        self.max_query_tokens = self.max_batch_size * self.n_mask
++        self.max_padded_query_tokens = max(
++            self.max_query_tokens,
++            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
++        )
++        self._shared_layer_names: dict[str, str] = {}
++
++    @property
++    def dstreamer_config(self) -> dict:
++        return (
++            getattr(self.draft_model_config.hf_config, "dstreamer_config", None) or {}
++        )
++
++    @override
++    def load_model(self, target_model: nn.Module) -> None:
++        target_attn_layer_names = set(
++            get_layers_from_vllm_config(
++                self.vllm_config,
++                AttentionLayerBase,  # type: ignore[type-abstract]
++            ).keys()
++        )
++        super().load_model(target_model)
++        self._wire_kv_sharing(target_attn_layer_names)
++        self.model.set_n_mask(self.n_mask)
++        self._share_target_embeddings(target_model)
++
++    def _wire_kv_sharing(self, target_attn_layer_names: set[str]) -> None:
++        """Point each adapter layer at the target layer whose KV it reads.
++
++        The prefix is derived from the target's own layer names so a multimodal
++        target resolves, and each assignment is validated: a name that silently
++        failed to resolve would read a different layer's KV, which costs acceptance
++        and nothing else.
++        """
++        from vllm.model_executor.layers.attention.attention import (
++            validate_kv_sharing_target,
++        )
++
++        target_prefix = "model.layers"
++        for name in sorted(target_attn_layer_names):
++            if ".layers." in name:
++                target_prefix = name.split(".layers.")[0] + ".layers"
++                break
++
++        ctx = self.vllm_config.compilation_config.static_forward_context
++        depth_map = self.model.model.adapter_depth_map
++        # Resolved from the target's real layer names; see the V2 speculator for why the
++        # Qwen3 template cannot be used for every architecture.
++        targets = resolve_target_attn_layer_names(depth_map, target_attn_layer_names)
++        for i, layer in enumerate(self.model.model.adapter_layers):
++            target = targets[i]
++            if target not in target_attn_layer_names:
++                raise ValueError(
++                    f"dstreamer adapter layer {i} needs the KV of target layer "
++                    f"{depth_map[i]} ('{target}'), which is not one of the target's "
++                    f"{len(target_attn_layer_names)} attention layers. Check "
++                    f"adapter_depth_map and the derived prefix '{target_prefix}'."
++                )
++            layer.attn.kv_sharing_target_layer_name = target
++            validate_kv_sharing_target(layer.attn.layer_name, target, ctx)
++            self._shared_layer_names[layer.attn.layer_name] = target
++
++        logger.info(
++            "dstreamer: %d adapter layers share target KV at depths %s; "
++            "the drafter allocates no KV cache blocks",
++            len(depth_map),
++            depth_map,
++        )
++
++    def _share_target_embeddings(self, target_model: nn.Module) -> None:
++        """Reuse the target's lm_head and embedding; the checkpoint has neither."""
++        inner = getattr(target_model, "model", target_model)
++        if hasattr(target_model, "lm_head"):
++            self.model.lm_head = target_model.lm_head
++        if hasattr(inner, "embed_tokens"):
++            self.model.model.embed_tokens = inner.embed_tokens
++
++    @override
++    def propose(self, *args, **kwargs):
++        """Log the first few windows' bonus + drafted token ids, then delegate.
++
++        Acceptance alone cannot separate "the adapter works but sees slightly wrong
++        context" from "the adapter is wrong". The drafted ids can: a plausible
++        continuation means the former, unrelated or repeated tokens the latter. Logged
++        beside the bonus token so the pair can be replayed through the eager
++        implementation on the same prefix and compared directly.
++        """
++        if not hasattr(self, "_profile"):
++            self._profile = os.environ.get("VLLM_DSTREAMER_PROFILE", "0") == "1"
++            self._prof_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
++            self._prof_every = int(
++                os.environ.get("VLLM_DSTREAMER_PROFILE_EVERY", "500")
++            )
++            self._prof_ms: list[float] = []
++            if self._profile:
++                logger.info(
++                    "dstreamer: VLLM_DSTREAMER_PROFILE=1 -- timing every draft "
++                    "window with "
++                    "CUDA events; summary printed by report_draft_cost()"
++                )
++        cap = int(self.dstreamer_config.get("debug_log_windows", 3))
++        n = getattr(self, "_drafts_logged", 0)
++        # ONE decision, taken before the call, for BOTH logs. Gating the second log on
++        # `_drafts_logged <= cap` would stay true once the counter stops at the cap, so
++        # it would fire on EVERY window and make out.tolist() a per-window GPU->CPU
++        # sync in the hot path.
++        log_this = n < cap
++        if log_this:
++            self._drafts_logged = n + 1
++            bonus = kwargs.get("next_token_ids")
++            if bonus is None and len(args) >= 4:
++                bonus = args[3]
++            logger.info(
++                "dstreamer: window %d bonus=%s",
++                self._drafts_logged,
++                bonus.tolist()[:4] if hasattr(bonus, "tolist") else bonus,
++            )
++        # PER-WINDOW DRAFT COST, opt-in via VLLM_DSTREAMER_PROFILE=1.
++        #
++        # The V1 runner gives every drafter PIECEWISE cudagraphs only (see
++        # gpu_model_runner.py: "the drafter still only uses piecewise cudagraphs ...
++        # and therefore does not want to use padded attention metadata"); FULL capture
++        # comes through the V2 runner's speculator. This timing shows what the draft
++        # window costs on this path.
++        #
++        # CUDA events, not perf_counter: the draft is async GPU work, so wall-clock
++        # around the call measures launch time, not execution. The events are stored
++        # and only resolved in the summary, so the hot path takes no synchronize.
++        if self._profile:
++            ev0 = torch.cuda.Event(enable_timing=True)
++            ev1 = torch.cuda.Event(enable_timing=True)
++            ev0.record()
++            out = super().propose(*args, **kwargs)
++            ev1.record()
++            self._prof_events.append((ev0, ev1))
++            # REPORT FROM INSIDE THE ENGINE PROCESS, PERIODICALLY. EngineCore runs in
++            # its own process, so the drafter is not addressable from the client.
++            # Logging on a cadence puts the numbers where the harness already reads
++            # other engine facts from -- the arm's log -- and needs no cross-process
++            # access.
++            if len(self._prof_events) >= self._prof_every:
++                self.report_draft_cost()
++        else:
++            out = super().propose(*args, **kwargs)
++        if log_this:
++            logger.info(
++                "dstreamer: window %d drafted=%s",
++                self._drafts_logged,
++                out.tolist()[:4] if hasattr(out, "tolist") else out,
++            )
++        return out
++
++    def report_draft_cost(self) -> dict | None:
++        """Resolve the recorded events into a distribution. Called once, at the end.
++
++        Returns None when profiling is off. The median matters more than the mean here:
++        the first few windows carry Triton JIT compilation, which is a one-off spike and
++        not the steady-state cost being measured.
++        """
++        if not getattr(self, "_profile", False) or not (
++            self._prof_events or self._prof_ms
++        ):
++            return None
++        # RESOLVE ONLY COMPLETED EVENTS, and do NOT synchronize: a synchronize would
++        # put a pipeline stall into the profiled run once per report, and DFlash is
++        # instrumented the same way, so both arms pay the same probe cost.
++        #
++        # query() is a non-blocking completion check. Pending pairs carry to the
++        # next report rather than being dropped, so the only loss is a few
++        # trailing windows at the end of a run.
++        done, pending = [], []
++        for a, b in self._prof_events:
++            if a.query() and b.query():
++                done.append(a.elapsed_time(b))
++            else:
++                pending.append((a, b))
++        self._prof_events = pending
++        if not done and not self._prof_ms:
++            return None
++        # ACCUMULATE ONLY NEW SAMPLES, then read the whole history back, so no
++        # window is counted twice across reports.
++        self._prof_ms.extend(done)
++        ms = sorted(self._prof_ms)
++        n = len(ms)
++        stats = {
++            "windows": n,
++            "median_ms": round(ms[n // 2], 3),
++            "p10_ms": round(ms[max(0, n // 10)], 3),
++            "p90_ms": round(ms[min(n - 1, 9 * n // 10)], 3),
++            "max_ms": round(ms[-1], 3),
++            "total_ms": round(sum(ms), 1),
++        }
++        # A single grep-able line, like the engine's own "GPU KV cache size" that the
++        # harness already parses. Keyed so a partial report mid-run and the final one
++        # are distinguishable by window count.
++        logger.info("DS_DRAFT_COST %s", json.dumps(stats))
++        logger.info(
++            "dstreamer draft cost over %d windows: median %.3f ms "
++            "(p10 %.3f, p90 %.3f, max %.3f) -- max is usually first-window JIT",
++            n, stats["median_ms"], stats["p10_ms"], stats["p90_ms"], stats["max_ms"],
++        )
++        # Resolved events were consumed above and pending ones deliberately
++        # kept, so there is nothing to clear here: clearing would discard pairs
++        # that had not completed and silently drop those windows.
++        return stats
++
++    @override
++    def dummy_run(self, num_tokens: int, *args, **kwargs):
++        """Round the token count up to a whole number of requests before drafting.
++
++        THE DRAFTER CANNOT BE CALLED WITH A PARTIAL REQUEST. Its layers reshape the
++        query buffer to (n_req, n_mask, heads, dim), which is impossible when num_tokens
++        is not a multiple of n_mask -- and _dummy_run calls it at the cudagraph capture
++        sizes, which can be smaller than n_mask. The local block and the LSE merge are
++        in the traced graph, so with a partial request Inductor derives n_mask from a
++        symbolic divisor that is zero at num_tokens=1:
++
++            ZeroDivisionError: integer division or modulo by zero
++
++        Padding here fixes it at the source and keeps the graph free of data-dependent
++        control flow, which is what makes it compilable and capturable. Dummy runs
++        discard their output, so drafting a few extra padding rows changes nothing.
++        """
++        # Ceiling division. No max(1, ...) floor: ceil already yields at least one whole
++        # request for any num_tokens >= 1, so a floor would be dead code.
++        whole_requests = -(-num_tokens // self.n_mask)
++        return super().dummy_run(whole_requests * self.n_mask, *args, **kwargs)
++
++    @override
++    def model_returns_tuple(self) -> bool:
++        """The adapter stack returns one tensor, not (last_hidden, hidden).
++
++        The base default is `method not in ("mtp", "draft_model", "dflash")`, so
++        "dstreamer" falls on the tuple side; propose() then unpacks our
++        [num_tokens, hidden] tensor and raises "too many values to unpack".
++        dStreamer has no separate feedback hidden state -- each window re-reads the
++        target's KV -- so there is nothing for a second tensor to carry.
++        """
++        return False
++
++    @override
++    def validate_same_kv_cache_group(self, kv_cache_config: KVCacheConfig) -> None:
++        """Skipped: adapter layers share the target's cache and are in no group of
++        their own, so the base class's lookup would raise KeyError. There is
++        nothing to validate."""
++
++    @override
++    def initialize_attn_backend(
++        self,
++        kv_cache_config: KVCacheConfig,
++        kernel_block_sizes: list[int] | None = None,
++    ) -> None:
++        """Build metadata groups, resolving each sharing layer's spec via its target."""
++        all_attn_layers = get_layers_from_vllm_config(
++            self.vllm_config,
++            AttentionLayerBase,  # type: ignore[type-abstract]
++        )
++        layer_to_gid: dict[str, int] = {}
++        layer_to_spec: dict[str, object] = {}
++        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
++            spec = group.kv_cache_spec
++            for name in group.layer_names:
++                layer_to_gid[name] = gid
++                layer_to_spec[name] = (
++                    spec.kv_cache_specs.get(name, spec)
++                    if isinstance(spec, UniformTypeKVCacheSpecs)
++                    else spec
++                )
++        for name, target in self._shared_layer_names.items():
++            if target in layer_to_gid:
++                layer_to_gid[name] = layer_to_gid[target]
++                layer_to_spec[name] = layer_to_spec[target]
++
++        groups: dict[tuple, AttentionGroup] = {}
++        for name in self._draft_attn_layer_names:
++            if name not in layer_to_spec:
++                continue
++            backend = all_attn_layers[name].get_attn_backend()
++            spec = layer_to_spec[name]
++            gid = layer_to_gid[name]
++            key = (backend.full_cls_name(), spec, gid)
++            if key not in groups:
++                groups[key] = AttentionGroup(
++                    backend=backend,
++                    metadata_builders=[],
++                    layer_names=[],
++                    kv_cache_spec=spec,
++                    kv_cache_group_id=gid,
++                )
++            groups[key].layer_names.append(name)
++
++        self.draft_attn_groups = list(groups.values())
++        for group in self.draft_attn_groups:
++            group.metadata_builders = [
++                group.backend.get_builder_cls()(
++                    group.kv_cache_spec,
++                    group.layer_names,
++                    self.vllm_config,
++                    self.device,
++                )
++            ]
++        logger.info(
++            "dstreamer: built %d attention group(s) covering %d layer(s): %s",
++            len(self.draft_attn_groups),
++            sum(len(g.layer_names) for g in self.draft_attn_groups),
++            [len(g.layer_names) for g in self.draft_attn_groups],
++        )
++        if not self.draft_attn_groups:
++            # With no groups, build_per_group_and_layer_attn_metadata returns an empty
++            # per-layer dict, the adapter layers get no metadata, and every draft is
++            # made without reading the target's KV -- acceptance zero, and no error.
++            raise RuntimeError(
++                f"dstreamer: no attention groups were built for the drafter. "
++                f"_draft_attn_layer_names={sorted(self._draft_attn_layer_names)}; "
++                f"shared={sorted(self._shared_layer_names)}. Every adapter layer must "
++                f"resolve to the kv cache group of the target layer it shares."
++            )
++        self.kv_cache_gid = self.draft_attn_groups[0].kv_cache_group_id
++        self.block_size = self.draft_attn_groups[0].kv_cache_spec.block_size
++
++    @override
++    def set_inputs_first_pass(
++        self,
++        target_token_ids: torch.Tensor,
++        next_token_ids: torch.Tensor,
++        target_positions: torch.Tensor,
++        target_hidden_states: torch.Tensor,
++        token_indices_to_sample: torch.Tensor | None,
++        cad: CommonAttentionMetadata,
++        num_rejected_tokens_gpu: torch.Tensor | None,
++    ) -> tuple[int, torch.Tensor, CommonAttentionMetadata]:
++        """Lay out n_mask MASK queries per request over the post-acceptance context.
++
++        No slot mapping is written: the MASK K/V is never cached. Every entry is
++        PADDING_SLOT_ID so the write is a no-op even if a backend ignored the
++        kv-sharing gate.
++        """
++        batch_size = cad.batch_size()
++        n_mask = self.n_mask
++        num_query_total = batch_size * n_mask
++
++        effective_seq_lens = cad.seq_lens
++        if num_rejected_tokens_gpu is not None:
++            effective_seq_lens = effective_seq_lens - num_rejected_tokens_gpu
++
++        self.input_ids[:num_query_total].fill_(self.mask_token_id)
++        self.input_ids[:num_query_total].view(batch_size, n_mask)[:, 0] = next_token_ids
++
++        positions = effective_seq_lens.unsqueeze(1) + torch.arange(
++            n_mask, device=self.device, dtype=effective_seq_lens.dtype
++        )
++        self._set_positions(num_query_total, positions.reshape(-1))
++
++        slot_mapping = torch.full(
++            (num_query_total,),
++            PADDING_SLOT_ID,
++            dtype=torch.int64,
++            device=self.device,
++        )
++
++        # Sample MASK rows 1..n_mask-1; row 0's logits are discarded.
++        rows = torch.arange(1, n_mask, device=self.device, dtype=torch.int32)
++        base = torch.arange(batch_size, device=self.device, dtype=torch.int32)
++        token_indices_to_sample = (base.unsqueeze(1) * n_mask + rows).reshape(-1)
++
++        new_cad = CommonAttentionMetadata(
++            query_start_loc=self.arange[: batch_size + 1] * n_mask,
++            seq_lens=effective_seq_lens,
++            query_start_loc_cpu=(
++                torch.from_numpy(self.token_arange_np[: batch_size + 1]).clone()
++                * n_mask
++            ),
++            _seq_lens_cpu=None,
++            _num_computed_tokens_cpu=None,
++            seq_lens_cpu_upper_bound=cad.seq_lens_cpu_upper_bound,
++            num_reqs=cad.num_reqs,
++            num_actual_tokens=num_query_total,
++            max_query_len=n_mask,
++            max_seq_len=cad.max_seq_len,
++            block_table_tensor=cad.block_table_tensor,
++            slot_mapping=slot_mapping,
++            # Every MASK row sees the same span, so the target region is uniform
++            # across query rows and stock paged attention can serve it.
++            causal=False,
++        )
++        return num_query_total, token_indices_to_sample, new_cad
++
++    @override
++    def _maybe_share_embeddings(self, target_language_model: nn.Module) -> None:
++        """Handled in load_model, where the target module is unwrapped."""
++
++    @override
++    def _maybe_share_lm_head(self, target_language_model: nn.Module) -> None:
++        """Handled in load_model."""
+diff --git a/vllm/v1/worker/gpu/spec_decode/__init__.py b/vllm/v1/worker/gpu/spec_decode/__init__.py
+index b527c9f..49060bb 100644
+--- a/vllm/v1/worker/gpu/spec_decode/__init__.py
++++ b/vllm/v1/worker/gpu/spec_decode/__init__.py
+@@ -26,6 +26,12 @@ def init_speculator(vllm_config: VllmConfig, device: torch.device):
+         )
+ 
+         return DFlashSpeculator(vllm_config, device)
++    elif speculative_config.method == "dstreamer":
++        from vllm.v1.worker.gpu.spec_decode.dstreamer.speculator import (
++            DStreamerSpeculator,
++        )
++
++        return DStreamerSpeculator(vllm_config, device)
+     elif speculative_config.method == "dspark":
+         from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
+             DSparkSpeculator,
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+index dd1bfdd..25f1649 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -764,3 +764,101 @@ def prepare_dflash_inputs(
+         CP_INTERLEAVE=cp_interleave,
+         BLOCK_SIZE=BLOCK_SIZE,
+     )
++
++
++# --------------------------------------------------------------------------------------
++# OPT-IN DRAFT-COST TIMING FOR DFLASH (VLLM_DFLASH_PROFILE=1).
++#
++# dStreamer's proposer times its own draft with CUDA events (VLLM_DSTREAMER_PROFILE=1).
++# This gives DFlash the same instrumentation, so a window's cost can be split into
++# draft and verify + bookkeeping for both drafters the same way.
++#
++# WHY A WRAPPER AND NOT AN EDIT TO propose(). This is upstream code carried as a patch;
++# the smaller and more mechanical the diff, the less it can rot against upstream.
++# Wrapping leaves propose() byte-identical, costs nothing when the env var is unset
++# (the class is not touched at all), and cannot change behaviour on the measured path
++# beyond two event records.
++#
++# CUDA events rather than perf_counter, for the same reason as the dStreamer side: the
++# draft is async GPU work, so wall-clock around the call times the launch, not the
++# execution. Events are resolved only in the periodic summary, so the hot path never
++# synchronizes.
++def _install_dflash_draft_profiling() -> None:
++    import json
++    import os
++
++    if os.environ.get("VLLM_DFLASH_PROFILE", "0") != "1":
++        return
++
++    every = int(os.environ.get("VLLM_DFLASH_PROFILE_EVERY", "500"))
++    original = DFlashSpeculator.propose
++
++    def _report(self) -> dict | None:
++        events = getattr(self, "_df_prof_events", None) or []
++        if not events and not getattr(self, "_df_prof_ms", None):
++            return None
++        # ONLY RESOLVE COMPLETED EVENTS. elapsed_time() raises if either event is still
++        # pending, and on the V2 path the engine runs step_with_batch_queue -- deeper
++        # pipelining than V1 -- so the most recently recorded pair routinely has not
++        # completed when the periodic report fires; resolving it raises "Both events
++        # must be completed before calculating elapsed time."
++        #
++        # query() is a non-blocking completion check, so this costs nothing and needs no
++        # synchronize -- a synchronize here would stall the very pipeline being
++        # measured. Pending pairs are carried to the next report rather than dropped,
++        # so no window is lost from the median.
++        done, pending = [], []
++        for a, b in events:
++            if a.query() and b.query():
++                done.append(a.elapsed_time(b))
++            else:
++                pending.append((a, b))
++        self._df_prof_events = pending
++        if not done and not getattr(self, "_df_prof_ms", None):
++            return None
++        self._df_prof_ms = getattr(self, "_df_prof_ms", []) + done
++        ms = sorted(self._df_prof_ms)
++        n = len(ms)
++        stats = {
++            "windows": n,
++            "median_ms": round(ms[n // 2], 3),
++            "p10_ms": round(ms[max(0, n // 10)], 3),
++            "p90_ms": round(ms[min(n - 1, 9 * n // 10)], 3),
++            "max_ms": round(ms[-1], 3),
++        }
++        # DF_DRAFT_COST mirrors dStreamer's DS_DRAFT_COST so one parser handles both.
++        logger.info("DF_DRAFT_COST %s", json.dumps(stats))
++        logger.info(
++            "dflash draft cost over %d windows: median %.3f ms "
++            "(p10 %.3f, p90 %.3f, max %.3f) -- max is usually first-window JIT",
++            n, stats["median_ms"], stats["p10_ms"], stats["p90_ms"], stats["max_ms"],
++        )
++        return stats
++
++    def propose(self, *args, **kwargs):
++        # dummy_run goes through the same entry point during profiling and capture, and
++        # timing it would fold warmup into the steady-state median.
++        if kwargs.get("dummy_run"):
++            return original(self, *args, **kwargs)
++        if not hasattr(self, "_df_prof_events"):
++            self._df_prof_events = []
++            self._df_prof_ms = []
++            logger.info(
++                "dflash: VLLM_DFLASH_PROFILE=1 -- timing every draft window with CUDA "
++                "events; summary logged as DF_DRAFT_COST every %d windows", every,
++            )
++        ev0 = torch.cuda.Event(enable_timing=True)
++        ev1 = torch.cuda.Event(enable_timing=True)
++        ev0.record()
++        out = original(self, *args, **kwargs)
++        ev1.record()
++        self._df_prof_events.append((ev0, ev1))
++        if len(self._df_prof_events) >= every:
++            _report(self)
++        return out
++
++    DFlashSpeculator.propose = propose
++    DFlashSpeculator.report_draft_cost = _report
++
++
++_install_dflash_draft_profiling()
+diff --git a/vllm/v1/worker/gpu/spec_decode/dstreamer/__init__.py b/vllm/v1/worker/gpu/spec_decode/dstreamer/__init__.py
+new file mode 100644
+index 0000000..0c557a7
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dstreamer/__init__.py
+@@ -0,0 +1,2 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
+diff --git a/vllm/v1/worker/gpu/spec_decode/dstreamer/speculator.py b/vllm/v1/worker/gpu/spec_decode/dstreamer/speculator.py
+new file mode 100644
+index 0000000..230a060
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dstreamer/speculator.py
+@@ -0,0 +1,788 @@
++# For licensing see accompanying LICENSE file.
++# Copyright (C) 2026 Apple Inc. All Rights Reserved.
++# Portions adapted from vLLM (https://github.com/vllm-project/vllm), Copyright
++# contributors to the vLLM project, licensed under Apache-2.0; see ACKNOWLEDGEMENTS.
++"""dStreamer speculator for the V2 model runner.
++
++WHY THIS EXISTS
++Without a V2 speculator dStreamer runs on the V1 runner with piecewise cudagraph
++capture, while DFlash gets FULL capture and a leaner per-window path on V2. This puts
++dStreamer on the same runner, so the runner is not a confound when the two drafters
++are compared.
++
++WHY NOT SUBCLASS AutoRegressiveSpeculator
++Gemma4Speculator is small because it inherits AutoRegressiveSpeculator.propose, which
++drafts ONE token per forward and loops. dStreamer emits all gamma tokens from a single
++pass over n_mask MASK slots, so that propose is the wrong shape. DFlashSpeculator has
++the right shape but most of it maintains its own paged draft KV cache, which we do not
++have: the adapter reads the TARGET's KV via kv_sharing_target_layer_name and allocates
++no blocks.
++
++So this is DraftModelSpeculator + a single-pass propose + Gemma4's KV-sharing pattern.
++
++WHAT ONLY A GPU RUN CAN CHECK
++Acceptance is the only test that separates a correct port from a silently broken one:
++the verify path is the unmodified target, so a mis-wired drafter proposes
++valid-but-bad tokens and only the speedup disappears. Acceptance should match the V1
++proposer on the same checkpoint; a collapse to near zero is the signature of a
++cudagraph replaying stale attention metadata -- see the note on capture below.
++"""
++
++from __future__ import annotations
++
++import os
++from typing import Any
++
++import torch
++import torch.nn as nn
++from typing_extensions import override
++
++from vllm.config import VllmConfig
++from vllm.config.compilation import CUDAGraphMode
++from vllm.forward_context import BatchDescriptor, set_forward_context
++from vllm.logger import init_logger
++from vllm.v1.attention.backend import AttentionCGSupport
++from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
++from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
++from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
++from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
++
++logger = init_logger(__name__)
++
++# WHAT THE ADAPTER ACTUALLY RECEIVES, logged once per kind behind
++# VLLM_DSTREAMER_DEBUG=1. The layer-side diagnostic in qwen3_dstreamer cannot answer
++# this alone: it logs once per distinct metadata STATE, and the memory-profiling call
++# legitimately passes None, so it consumes the "NoneType" slot before generation ever
++# runs. A second None at generation time -- meaning the adapter reads no target KV and
++# drafts from MASK embeddings alone -- is then invisible. Logging where the metadata is
++# BUILT separates the two.
++_DS_DEBUG = os.environ.get("VLLM_DSTREAMER_DEBUG", "0") == "1"
++_MD_LOGGED: set[str] = set()
++_ENTRY_LOGGED: set[tuple[bool, bool]] = set()
++_PROPOSE_CALLS = 0
++_REAL_CALLS_LOGGED = 0
++_FRONTIER_BUCKETS: set[int] = set()
++
++
++def _log_frontier(input_batch, num_rejected, seq_lens, num_reqs: int) -> None:
++    """On REAL calls only, print the arithmetic that sets the paged read's span.
++
++    ONLY non-dummy calls. A warmup or profiling call carries legitimately meaningless
++    values -- an empty cache, seq_lens pinned to max_model_len -- that a fire-once log
++    would report as if they described generation. Gating on `not dummy_run` is the
++    only condition a probe cannot satisfy.
++
++    What to look for: seq_lens must be the ABSOLUTE context length (prompt + generated),
++    because it becomes seqused_k for the paged read. DFlash derives its own from the
++    last absolute POSITION for exactly this reason, and says so:
++    "seq_lens is the absolute sequence length the draft attention reads up to
++    (context + query), not just the count of accepted tokens this step."
++    """
++    global _REAL_CALLS_LOGGED
++    if not _DS_DEBUG:
++        return
++    # SAMPLED BY CONTEXT LENGTH, NOT BY CALL ORDER. Capping at the first N real calls
++    # would see only the warmup right after engine init, whose sequences are short.
++    # Bucketing on seq_lens // 16 gives one line per context-length regime, so warmup
++    # requests and longer ones are separate entries, not the former hiding the latter.
++    bucket = int(seq_lens[0]) // 16 if num_reqs else -1
++    if bucket in _FRONTIER_BUCKETS or len(_FRONTIER_BUCKETS) >= 8:
++        return
++    _FRONTIER_BUCKETS.add(bucket)
++    _REAL_CALLS_LOGGED += 1
++    n = min(4, num_reqs)
++    logger.warning(
++        "dstreamer: frontier #%d  input_batch.seq_lens[:%d]=%s  num_rejected=%s  "
++        "-> our seq_lens=%s   positions[:%d]=%s  num_scheduled=%s  "
++        "num_computed=%s",
++        _REAL_CALLS_LOGGED, n,
++        input_batch.seq_lens[:n].tolist(),
++        num_rejected[:n].tolist(),
++        seq_lens[:n].tolist(),
++        n, input_batch.positions[: n * 4].tolist(),
++        list(getattr(input_batch, "num_scheduled_tokens", [])[:n]),
++        list(getattr(input_batch, "num_computed_tokens_np", [])[:n]),
++    )
++
++
++def _log_propose_entry(dummy_run: bool, skip_attn: bool, num_reqs: int) -> None:
++    """Log the first propose() entry of each BRANCH, with the flags that select it.
++
++    KEYED ON THE FLAGS, NOT COUNTED. The two branches of propose() are chosen by
++    (dummy_run, skip_attn_for_dummy_run), and the memory probe plus warmup call this
++    several times before generation runs, so a cap on the first few calls would log
++    only those. One entry per distinct flag pair fires no matter how many calls precede
++    it, and the running count says whether the branch is rare or every window.
++    """
++    global _PROPOSE_CALLS
++    _PROPOSE_CALLS += 1
++    key = (bool(dummy_run), bool(skip_attn))
++    if not _DS_DEBUG or key in _ENTRY_LOGGED:
++        return
++    _ENTRY_LOGGED.add(key)
++    # WARNING, NOT INFO. benchmark_vllm_vs_dflash.sh pipes the engine's output through
++    # its own grep before the terminal, matching a fixed pattern list plus
++    # WARNING|ERROR|Traceback. An info line whose text is not on that list goes only to
++    # the per-arm log file.
++    logger.warning(
++        "dstreamer: propose() dummy_run=%s skip_attn_for_dummy_run=%s num_reqs=%d "
++        "(first seen at call #%d) -> %s",
++        dummy_run, skip_attn, num_reqs, _PROPOSE_CALLS,
++        "EARLY RETURN: attn_metadata=None, adapter reads NO target KV"
++        if (dummy_run and skip_attn) else "real drafting path",
++    )
++
++
++def _log_draft_metadata_once(md, layer_names, kind: str) -> None:
++    """Report the draft metadata's type, size and whether it keys our layers."""
++    if not _DS_DEBUG or kind in _MD_LOGGED:
++        return
++    _MD_LOGGED.add(kind)
++    if isinstance(md, dict):
++        present = [n for n in layer_names if n in md]
++        logger.warning(
++            "dstreamer[%s]: draft attn_metadata dict(%d); %d/%d adapter layers "
++            "keyed; sample keys %s",
++            kind, len(md), len(present), len(layer_names), sorted(md)[:3],
++        )
++        if len(present) != len(layer_names):
++            logger.error(
++                "dstreamer[%s]: %d adapter layer(s) have NO metadata: %s. Those "
++                "layers read NO target KV; their drafts come from MASK embeddings "
++                "alone.",
++                kind, len(layer_names) - len(present),
++                [n for n in layer_names if n not in md][:4],
++            )
++    else:
++        logger.error(
++            "dstreamer[%s]: draft attn_metadata is %s, not a dict. In GENERATION "
++            "that means every adapter layer attends to NOTHING: "
++            "dstreamer_paged_attend takes its no-context path, zeroes the paged "
++            "output and fills lse with -inf, so the merge reduces to the local MASK "
++            "block. Acceptance collapses to marginal token statistics and nothing "
++            "raises.",
++            kind, type(md).__name__,
++        )
++
++
++class DStreamerSpeculator(DraftModelSpeculator):
++    """One forward over n_mask MASK slots per request, gamma = n_mask - 1 drafts out."""
++
++    _speculator_name = "dStreamer"
++
++    def __init__(self, vllm_config: VllmConfig, device: torch.device):
++        super().__init__(vllm_config, device)
++        cfg = self.dstreamer_config
++
++        # n_mask IS NOT num_speculative_tokens. MASK slot 0's logits are discarded -- it
++        # carries the bonus token and predicts a position the target already sampled --
++        # so n_mask rows yield n_mask - 1 usable drafts. Getting this wrong does not
++        # raise; it shifts every drafted position by one and acceptance collapses.
++        self.n_mask = int(cfg.get("n_mask", 4))
++        if self.num_speculative_steps != self.n_mask - 1:
++            raise ValueError(
++                f"dstreamer: num_speculative_tokens={self.num_speculative_steps} but "
++                f"n_mask={self.n_mask}; it must be n_mask - 1 = "
++                f"{self.n_mask - 1}. MASK "
++                f"slot 0 predicts an already-sampled position and is discarded."
++            )
++        self.num_query_per_req = self.n_mask
++        self.max_query_tokens = self.max_num_reqs * self.n_mask
++
++        # The MASK token id must match the one TRAINING used (vocab_size - 1), not the
++        # tokenizer's pad id. The converter writes it; disagreement between its two
++        # copies destroys acceptance with nothing raised. THE V1 PROPOSER READS
++        # self.parallel_drafting_token_id, WHICH IS ITS OWN ATTRIBUTE, set by
++        # SpecDecodeBaseProposer._init_parallel_drafting_params; SpeculativeConfig has
++        # no such field. On V2 the resolver is a free function over the draft
++        # hf_config, and it finds our converter's top-level mask_token_id.
++        self.mask_token_id = get_parallel_drafting_token_id(
++            self.draft_model_config.hf_config
++        )
++        nested = cfg.get("mask_token_id")
++        if nested is not None and int(nested) != self.mask_token_id:
++            raise ValueError(
++                f"dstreamer_config.mask_token_id={nested} disagrees with the config's "
++                f"top-level mask_token_id={self.mask_token_id}. Regenerate the "
++                f"draft dir."
++            )
++
++        # SAMPLING LAYOUT IS STATIC, so build it once. For request r we sample rows
++        # r*n_mask + 1 .. r*n_mask + gamma, skipping row 0.
++        g = self.num_speculative_steps
++        req = torch.arange(self.max_num_reqs, dtype=torch.int32, device=device)
++        row = torch.arange(1, self.n_mask, dtype=torch.int32, device=device)
++        self.sample_indices = (
++            req.unsqueeze(1) * self.n_mask + row.unsqueeze(0)
++        ).reshape(-1)
++        self.sample_offsets = row.repeat(self.max_num_reqs)
++        # SAMPLE_IDX_MAPPING IS *NOT* STATIC, because it holds GLOBAL request-state
++        # slots, not local batch rows. gumbel_sample indexes temperature and seeds with
++        # it, and both are laid out by global slot -- DFlash's kernel stores
++        # req_state_idx = idx_mapping[req_idx] here (speculator.py:634) and writes
++        # temperature at out_temperature_ptr + req_state_idx (line 647). Filling it with
++        # a local arange gives every request the wrong sampling parameters as soon as
++        # the batch is not identity-mapped, which raises nothing.
++        #
++        # -1 is the "ignore this row" value the base documents (line 409), so padded
++        # rows are initialised to it rather than to slot 0.
++        self.sample_idx_mapping = torch.full(
++            (self.max_num_reqs * g,), -1, dtype=torch.int32, device=device
++        )
++        self.sample_pos = torch.zeros(
++            self.max_num_reqs * g, dtype=torch.int64, device=device
++        )
++        # The base's self.arange lives on the CPU (it feeds query_start_loc_cpu), so the
++        # device copy that fills the GPU query_start_loc buffer has to be its own.
++        self.req_arange = torch.arange(
++            self.max_num_reqs + 1, dtype=torch.int32, device=device
++        )
++        self.draft_step = torch.arange(g, dtype=torch.int32, device=device).repeat(
++            self.max_num_reqs
++        )
++        self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
++        self._shared_layer_names: dict[str, str] = {}
++
++    @property
++    def dstreamer_config(self) -> dict:
++        hf = self.draft_model_config.hf_config
++        return getattr(hf, "dstreamer_config", None) or {}
++
++    # ---- model loading and KV sharing
++    # ---------------------------------------------------
++
++    @override
++    def load_draft_model(
++        self,
++        target_model: nn.Module,
++        target_attn_layer_names: set[str],
++    ) -> nn.Module:
++        from vllm.compilation.backends import set_model_tag
++        from vllm.model_executor.model_loader import get_model
++
++        with set_model_tag("dstreamer_head"):
++            model = get_model(
++                vllm_config=self.attn_vllm_config, model_config=self.draft_model_config
++            )
++        return model
++
++    @override
++    def load_model(self, target_model: nn.Module) -> None:
++        from vllm.config import get_layers_from_vllm_config
++        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
++
++        # SNAPSHOT THE TARGET'S LAYER NAMES BEFORE the drafter registers its own, or the
++        # adapter's layers appear in the set it is validated against and a typo in the
++        # depth map resolves to an adapter layer instead of failing.
++        target_attn_layer_names = set(
++            get_layers_from_vllm_config(
++                self.vllm_config,
++                AttentionLayerBase,  # type: ignore[type-abstract]
++            ).keys()
++        )
++        super().load_model(target_model)
++        self._wire_kv_sharing(target_attn_layer_names)
++        self.model.set_n_mask(self.n_mask)
++        self._share_target_embeddings(target_model)
++
++    def _wire_kv_sharing(self, target_attn_layer_names: set[str]) -> None:
++        """Point each adapter layer at the target layer whose KV it reads.
++
++        This is the piece that transplants unchanged from V1 and from
++        Gemma4Speculator._setup_gemma4_kv_sharing: gpu/attn_utils.py honours
++        kv_sharing_target_layer_name on the V2 path, so the drafter still allocates
++        ZERO KV blocks here and the whole KV budget stays with the target.
++
++        Every assignment is validated. A name that silently failed to resolve would
++        read a DIFFERENT layer's KV -- fluent drafts, acceptance near chance, no error.
++        """
++        from vllm.model_executor.layers.attention.attention import (
++            validate_kv_sharing_target,
++        )
++        from vllm.model_executor.models.qwen3_dstreamer import (
++            resolve_target_attn_layer_names,
++        )
++
++        ctx = self.vllm_config.compilation_config.static_forward_context
++        depth_map = self.model.model.adapter_depth_map
++        # RESOLVED FROM THE TARGET'S OWN LAYER NAMES, not templated from an
++        # architecture. The sub-module name is architecture-specific -- Qwen3's
++        # attention is at model.layers.N.self_attn.attn, gpt-oss's at
++        # model.layers.N.attn.attn (gpt_oss.py:440) -- and a template that misses
++        # raises here rather than silently wiring an adapter layer to the wrong depth.
++        # It also makes the check below redundant by construction, so it is kept only
++        # as an assertion.
++        targets = resolve_target_attn_layer_names(depth_map, target_attn_layer_names)
++        for i, layer in enumerate(self.model.model.adapter_layers):
++            target = targets[i]
++            if target not in target_attn_layer_names:
++                raise ValueError(
++                    f"dstreamer adapter layer {i} needs the KV of target layer "
++                    f"{depth_map[i]} ('{target}'), which is not one of the target's "
++                    f"{len(target_attn_layer_names)} attention layers. Check "
++                    f"adapter_depth_map against the target's depth."
++                )
++            layer.attn.kv_sharing_target_layer_name = target
++            validate_kv_sharing_target(layer.attn.layer_name, target, ctx)
++            self._shared_layer_names[layer.attn.layer_name] = target
++        logger.info(
++            "dstreamer: %d adapter layers share target KV at depths %s; "
++            "the drafter allocates no KV cache blocks",
++            len(depth_map),
++            depth_map,
++        )
++
++    def _share_target_embeddings(self, target_model: nn.Module) -> None:
++        """Reuse the target's lm_head and embedding; the checkpoint has neither."""
++        inner = getattr(target_model, "model", target_model)
++        if hasattr(target_model, "lm_head"):
++            self.model.lm_head = target_model.lm_head
++        if hasattr(inner, "embed_tokens"):
++            self.model.model.embed_tokens = inner.embed_tokens
++
++    # ---- cudagraphs
++    # ---------------------------------------------------------------------
++
++    @override
++    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
++        """FULL decode-only capture of the n_mask-wide query forward, or nothing.
++
++        PIECEWISE is deliberately not offered: piecewise is what V1 already gives us,
++        and the point of this speculator is FULL capture plus V2's leaner per-window
++        path. Falling back to piecewise here would silently reproduce V1's cost on the
++        V2 runner.
++        """
++        wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
++        supports_full = (
++            self.attn_cg_support.min_cg_support.value
++            >= AttentionCGSupport.UNIFORM_BATCH.value
++        )
++        if wants_full and not supports_full:
++            logger.warning(
++                "dStreamer draft attention (%s) does not support full CUDA graphs; "
++                "running the draft eagerly. Expect V1-like draft cost.",
++                self.attn_cg_support.min_cg_attn_backend,
++            )
++        mode = (
++            CUDAGraphMode.FULL_DECODE_ONLY
++            if (wants_full and supports_full)
++            else CUDAGraphMode.NONE
++        )
++        self.query_cudagraph_manager = DFlashCudaGraphManager(
++            self.vllm_config,
++            self.device,
++            mode,
++            decode_query_len=self.num_query_per_req,
++        )
++
++    @override
++    def capture(self) -> None:
++        logger.info("Capturing model for dStreamer speculator...")
++        # Padded sample rows must not scatter into a live request during capture.
++        self.sample_pos.zero_()
++        self.sample_idx_mapping.fill_(-1)
++        assert self.query_cudagraph_manager is not None
++        self.query_cudagraph_manager.capture(
++            self._generate_draft,
++            self.input_buffers,
++            self.block_tables,
++            self.attn_groups,
++            self.kv_cache_config,
++            self.max_model_len,
++            # NON-CAUSAL. The MASK queries attend to a uniform span of the target's
++            # context and bidirectionally within their own block, so there is no causal
++            # structure over them. DFlash asserts the same thing at dflash.py:319.
++            causal=False,
++            progress_bar_desc="Capturing dstreamer CUDA graphs",
++        )
++
++    # ---- drafting
++    # -----------------------------------------------------------------------
++
++    def _run_model(
++        self,
++        num_tokens: int,
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
++        num_tokens_across_dp: torch.Tensor | None,
++        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
++    ) -> torch.Tensor:
++        """One adapter forward under a forward context.
++
++        DraftModelSpeculator does NOT provide this -- DFlash and AutoRegressive each
++        define their own -- so it lives here. inputs_embeds is None: the adapter embeds
++        the MASK ids with the target's shared embedding table.
++        """
++        batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
++        with set_forward_context(
++            attn_metadata,
++            self.vllm_config,
++            num_tokens=num_tokens,
++            cudagraph_runtime_mode=cudagraph_runtime_mode,
++            num_tokens_across_dp=num_tokens_across_dp,
++            slot_mapping=slot_mappings,
++            batch_descriptor=batch_descriptor,
++        ):
++            return self.model(
++                input_ids=self.input_buffers.input_ids[:num_tokens],
++                positions=self.input_buffers.positions[:num_tokens],
++                inputs_embeds=None,
++            )
++
++    def _generate_draft(
++        self,
++        num_reqs: int,
++        num_tokens_padded: int,
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
++        num_tokens_across_dp: torch.Tensor | None,
++        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
++    ) -> None:
++        """One adapter forward, then gamma tokens per request out of the n_mask rows."""
++        hidden = self._run_model(
++            num_tokens_padded,
++            attn_metadata,
++            slot_mappings,
++            num_tokens_across_dp,
++            cudagraph_runtime_mode,
++        )
++        g = self.num_speculative_steps
++        n = num_reqs * g
++        sampled = self.sample_draft(
++            hidden[self.sample_indices[:n]],
++            self.sample_pos[:n],
++            self.sample_idx_mapping[:n],
++            self.temperature,
++            self.seeds,
++            self.draft_step[:n],
++            self.draft_logits,
++        )
++        self.draft_tokens[:num_reqs] = sampled.view(num_reqs, g)
++
++    @override
++    def propose(
++        self,
++        input_batch,
++        attn_metadata: dict[str, Any],
++        slot_mappings: dict[str, torch.Tensor],
++        last_hidden_states: torch.Tensor,
++        aux_hidden_states: list[torch.Tensor] | None,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++        next_prefill_tokens: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        dp_sync: DPSyncState | None = None,
++        dummy_run: bool = False,
++        skip_attn_for_dummy_run: bool = False,
++        mm_inputs=None,
++        is_profile: bool = False,
++    ) -> torch.Tensor:
++        num_reqs = input_batch.num_reqs
++        n_mask = self.n_mask
++        g = self.num_speculative_steps
++        num_query_tokens = num_reqs * n_mask
++        _log_propose_entry(dummy_run, skip_attn_for_dummy_run, num_reqs)
++
++        # THE ADAPTER NEVER READS THE TARGET'S HIDDEN STATES. It cross-attends into the
++        # target's paged KV instead, which is why it allocates no blocks.
++        # last_hidden_states and aux_hidden_states are therefore unused, and must NOT be
++        # copied into a buffer -- doing so costs a hidden-size memcpy per window for
++        # nothing.
++        del last_hidden_states, aux_hidden_states
++
++        # POST-ACCEPTANCE FRONTIER, ON DEVICE. seq_lens still describes the pre-
++        # acceptance window, so the MASK queries must sit at seq_lens - num_rejected.
++        # Reading either tensor on the host would serialise the draft behind the accept
++        # scan and is what async scheduling exists to avoid.
++        seq_lens = self.input_buffers.seq_lens
++        torch.sub(
++            input_batch.seq_lens[:num_reqs],
++            num_rejected[:num_reqs],
++            out=seq_lens[:num_reqs],
++        )
++        if not dummy_run:
++            _log_frontier(input_batch, num_rejected, seq_lens, num_reqs)
++
++        # EVERY QUERY IS A MASK TOKEN EXCEPT SLOT 0, which carries the accepted bonus
++        # token. Filling the whole span first and overwriting column 0 keeps this to two
++        # kernels and no host round trip. last_sampled IS [max_num_reqs, 1], NOT
++        # [max_num_reqs]. The base class annotates it as 1-D and it is not --
++        # states.py declares torch.zeros(max_num_reqs, 1). Both DFlash's and
++        # AutoRegressive's Triton kernels read it flat (last_sampled_ptr +
++        # req_state_idx), which for a contiguous [N, 1] buffer is exactly column 0.
++        #
++        # Asserted rather than squeezed: if upstream ever widens this to [N, k] holding
++        # a history, column 0 could become the OLDEST token instead of the newest, and
++        # MASK slot 0 would carry the wrong bonus token. That costs acceptance and
++        # raises nothing.
++        assert last_sampled.dim() == 2 and last_sampled.shape[1] == 1, (
++            f"last_sampled is {tuple(last_sampled.shape)}; this code assumes "
++            f"[max_num_reqs, 1] and takes column 0 as the bonus token. If it now holds "
++            f"several tokens per request, pick the newest explicitly."
++        )
++        # GLOBAL REQUEST SLOTS FOR THE SAMPLED-TOKEN BUFFERS, LOCAL ROWS FOR EVERYTHING
++        # ELSE. The runner mixes the two index spaces and nothing in the signature says
++        # so: seq_lens, num_rejected and num_sampled are [num_reqs] local, while
++        # last_sampled and next_prefill_tokens are the PERSISTENT per-request-state
++        # buffers, passed whole (model_runner.py). DFlash's kernel makes the split
++        # explicit -- it loads num_rejected at req_idx but last_sampled at
++        # req_state_idx = idx_mapping[req_idx] (dflash/speculator.py).
++        #
++        # Reading last_sampled at LOCAL rows is correct only while the batch happens to
++        # be identity-mapped, which it is until the first request finishes. After that
++        # each remaining request takes some other request's last token as its MASK slot
++        # 0 anchor and the entire window is conditioned on the wrong token.
++        #
++        # Returning draft_tokens by LOCAL row stays correct -- the runner scatters them
++        # with idx_mapping itself (model_runner.py).
++        slots = input_batch.idx_mapping[:num_reqs]
++        bonus = last_sampled[:, 0].index_select(0, slots)
++
++        # CHUNKED PREFILL: a request still consuming its prompt has sampled nothing, so
++        # its anchor is the next PROMPT token rather than a sampled one -- otherwise it
++        # anchors on a stale slot and drafts nonsense for the whole prefill. Chunked
++        # prefill is enabled by default, so this is a live path.
++        # next_prefill_tokens is [lookahead, max_num_reqs]; the kernel reads it at flat
++        # offset req_state_idx, so a flattened gather is the faithful translation and is
++        # right whether or not the leading lookahead dimension is present.
++        bonus = torch.where(
++            num_sampled[:num_reqs] > 0,
++            bonus,
++            next_prefill_tokens.view(-1).index_select(0, slots).to(bonus.dtype),
++        )
++
++        ids = self.input_buffers.input_ids
++        ids[:num_query_tokens].fill_(self.mask_token_id)
++        ids[:num_query_tokens].view(num_reqs, n_mask)[:, 0] = bonus
++
++        pos = self.input_buffers.positions
++        torch.add(
++            seq_lens[:num_reqs].unsqueeze(1).to(pos.dtype),
++            torch.arange(n_mask, device=self.device, dtype=pos.dtype).unsqueeze(0),
++            out=pos[:num_query_tokens].view(num_reqs, n_mask),
++        )
++
++        # CLAMPED INTO THE ROPE TABLE. The base clamps its own seq-len upper bound to
++        # max_model_len for the same reason (speculator.py:295): a position past the
++        # table is an index error, and the profiling path below runs on whatever
++        # seq_lens the probe supplies rather than on a scheduled request's real
++        # frontier.
++        pos[:num_query_tokens].clamp_(max=self.max_model_len - 1)
++
++        # The MASK K/V is transient and never cached, so the sample positions used for
++        # gumbel seeding come from the query positions themselves.
++        self.sample_pos[: num_reqs * g] = pos[:num_query_tokens].view(num_reqs, n_mask)[
++            :, 1:
++        ].reshape(-1)
++
++        # SAMPLING INPUTS GO THROUGH THE BASE HELPER, which copies INTO the preallocated
++        # temperature/seeds/idx_mapping buffers. Rebinding self.temperature =
++        # temperature instead looks equivalent and works in eager, but a captured FULL
++        # graph holds the ORIGINAL buffer's address, so replay would read whatever that
++        # buffer last held.
++        self._copy_request_inputs(
++            num_reqs, input_batch.idx_mapping[:num_reqs], temperature, seeds
++        )
++        # Each drafted row carries its request's GLOBAL slot, broadcast without a
++        # materialised repeat_interleave. Rows past the batch keep -1, which the sampler
++        # ignores.
++        self.sample_idx_mapping.fill_(-1)
++        self.sample_idx_mapping[: num_reqs * g].view(num_reqs, g).copy_(
++            self.idx_mapping[:num_reqs].unsqueeze(1)
++        )
++
++        # MEMORY-PROFILING PATH. profile_run() calls propose() BEFORE
++        # initialize_kv_cache(), so set_attn() has not run and neither
++        # self.block_tables nor self.kv_cache_config exists yet, and reaching
++        # _build_draft_attn_metadata here would raise AttributeError. DFlash carries
++        # the same early return for the same reason.
++        #
++        # Running with attn_metadata=None is safe and meaningful for us specifically:
++        # dstreamer_paged_attend already treats missing metadata as "no context",
++        # zeroing its output and filling lse with -inf, so the LSE merge reduces to the
++        # local MASK block alone. That is a forward with the right shapes and
++        # meaningless values, which is exactly what a memory probe needs. The inputs are
++        # laid out above first, so the embedding lookup and RoPE see in-range ids and
++        # positions rather than whatever the buffers happened to hold.
++        if dummy_run and skip_attn_for_dummy_run:
++            self._prepare_eplb_forward(num_query_tokens)
++            _log_draft_metadata_once(None, self._shared_layer_names, "profile")
++            self._generate_draft(
++                num_reqs,
++                num_query_tokens,
++                None,
++                None,
++                dp_sync.num_tokens_across_dp if dp_sync is not None else None,
++                CUDAGraphMode.NONE,
++            )
++            return self.draft_tokens[:num_reqs]
++
++        # EVERY WINDOW IS EXACTLY n_mask TOKENS PER REQUEST, so the batch is uniform and
++        # a FULL graph is dispatchable. uniform_token_count is what tells the manager
++        # that -- and it also guarantees the padded token count stays a multiple of
++        # n_mask, which the adapter requires: its layers reshape the query buffer to
++        # (n_req, n_mask, heads, dim), and a non-multiple makes Inductor divide by a
++        # symbolic divisor that is zero at num_tokens=1.
++        batch_desc, batch_sync = dispatch_cg_and_sync_dp(
++            self.query_cudagraph_manager,
++            num_reqs,
++            num_query_tokens,
++            uniform_token_count=self.num_query_per_req,
++            dp_size=self.dp_size,
++            dp_rank=self.dp_rank,
++            need_eager=is_profile,
++        )
++        num_reqs_padded = batch_desc.num_reqs or num_reqs
++        num_tokens_padded = batch_desc.num_tokens
++        num_tokens_across_dp = (
++            batch_sync.num_tokens_across_dp if batch_sync is not None else None
++        )
++
++        # QUERY_START_LOC ON THE DEVICE, WHICH NOTHING ELSE FILLS FOR US. The
++        # speculator's input_buffers are its OWN, not the target's, so this buffer stays
++        # at zeros unless the speculator writes it -- DFlash fills it inside its Triton
++        # prepare kernel (dflash/speculator.py), and the base's
++        # _build_draft_attn_metadata builds only the CPU copy and reads the GPU one
++        # straight out of input_buffers (speculator.py).
++        #
++        # All-zeros means every request's queries begin at token 0, so the adapter reads
++        # one request's MASK rows against another's context. Nothing raises: the drafts
++        # are valid token ids that the target then rejects, every time.
++        #
++        # min(i, num_reqs) * n_mask, matching the base's CPU construction exactly --
++        # clamped rather than plain arange so the series stays non-decreasing past
++        # num_reqs, which some attention backends require of padded rows.
++        qsl = self.input_buffers.query_start_loc
++        torch.clamp(
++            self.req_arange[: num_reqs_padded + 1],
++            max=num_reqs,
++            out=qsl[: num_reqs_padded + 1],
++        )
++        qsl[: num_reqs_padded + 1] *= n_mask
++
++        # Rebuilt even when replaying a FULL graph, so the metadata builder's own state
++        # advances -- DFlash does the same for the same reason. step=n_mask because the
++        # MASK queries extend each request's context by that many positions.
++        draft_attn_metadata = self._build_draft_attn_metadata(
++            num_reqs=num_reqs,
++            num_reqs_padded=num_reqs_padded,
++            num_tokens_padded=num_tokens_padded,
++            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
++            step=n_mask,
++            num_query_per_req=n_mask,
++            causal=False,
++        )
++        self._prepare_eplb_forward(num_query_tokens)
++        _log_draft_metadata_once(
++            draft_attn_metadata, self._shared_layer_names,
++            f"generate/{batch_desc.cg_mode.name}",
++        )
++        if batch_desc.cg_mode == CUDAGraphMode.FULL:
++            assert self.query_cudagraph_manager is not None
++            self.query_cudagraph_manager.run_fullgraph(batch_desc)
++        else:
++            self._generate_draft(
++                num_reqs,
++                num_tokens_padded,
++                draft_attn_metadata,
++                # NO SLOT MAPPING. The MASK K/V must never be written into the target's
++                # cache; passing None is the belt to kv_sharing's braces.
++                None,
++                num_tokens_across_dp,
++                batch_desc.cg_mode,
++            )
++        return self.draft_tokens[:num_reqs]
++
++
++def _install_dstreamer_draft_profiling() -> None:
++    """Opt-in CUDA-event timing of the draft window, behind VLLM_DSTREAMER_PROFILE=1.
++
++    A DELIBERATE MIRROR of _install_dflash_draft_profiling in
++    v1/worker/gpu/spec_decode/dflash/speculator.py. The two must stay identical in
++    what they enclose, because the only use of these numbers is to compare the two
++    drafters against each other: both wrap the whole propose() call, so both include
++    input preparation (our layout kernels, DFlash's Triton prepare) as well as the
++    forward. Time one differently from the other and the comparison is worthless.
++
++    The V1 proposer (v1/spec_decode/dstreamer.py) has its own copy for the V1 runner.
++    Only one class is live in any given run, so both can read the same env var.
++    """
++    import json
++    import os
++
++    if os.environ.get("VLLM_DSTREAMER_PROFILE", "0") != "1":
++        return
++
++    every = int(os.environ.get("VLLM_DSTREAMER_PROFILE_EVERY", "500"))
++    original = DStreamerSpeculator.propose
++
++    def _report(self) -> dict | None:
++        events = getattr(self, "_zs_prof_events", None) or []
++        if not events and not getattr(self, "_zs_prof_ms", None):
++            return None
++        # ONLY RESOLVE COMPLETED EVENTS. elapsed_time() raises if either event is still
++        # pending, and V2 runs step_with_batch_queue -- deeper pipelining than V1 -- so
++        # the most recent pair routinely has not completed when the periodic report
++        # fires. query() is a non-blocking check, so this needs no synchronize; a
++        # synchronize here would stall the very pipeline being measured. Pending pairs
++        # carry to the next report rather than being dropped, so no window is lost.
++        done, pending = [], []
++        for a, b in events:
++            if a.query() and b.query():
++                done.append(a.elapsed_time(b))
++            else:
++                pending.append((a, b))
++        self._zs_prof_events = pending
++        if not done and not getattr(self, "_zs_prof_ms", None):
++            return None
++        # EXTEND with the new samples only, so no window is counted twice across
++        # reports.
++        self._zs_prof_ms = getattr(self, "_zs_prof_ms", []) + done
++        ms = sorted(self._zs_prof_ms)
++        n = len(ms)
++        stats = {
++            "windows": n,
++            "median_ms": round(ms[n // 2], 3),
++            "p10_ms": round(ms[max(0, n // 10)], 3),
++            "p90_ms": round(ms[min(n - 1, 9 * n // 10)], 3),
++            "max_ms": round(ms[-1], 3),
++        }
++        logger.info("DS_DRAFT_COST %s", json.dumps(stats))
++        logger.info(
++            "dstreamer draft cost over %d windows: median %.3f ms "
++            "(p10 %.3f, p90 %.3f, max %.3f) -- max is usually first-window JIT",
++            n, stats["median_ms"], stats["p10_ms"], stats["p90_ms"], stats["max_ms"],
++        )
++        return stats
++
++    def propose(self, *args, **kwargs):
++        # dummy_run reaches this same entry point during memory profiling and capture,
++        # and timing it would fold warmup into the steady-state median.
++        if kwargs.get("dummy_run"):
++            return original(self, *args, **kwargs)
++        if not hasattr(self, "_zs_prof_events"):
++            self._zs_prof_events = []
++            self._zs_prof_ms = []
++            logger.info(
++                "dstreamer: VLLM_DSTREAMER_PROFILE=1 -- timing every draft window with "
++                "CUDA events; summary logged as DS_DRAFT_COST every %d windows", every,
++            )
++        ev0 = torch.cuda.Event(enable_timing=True)
++        ev1 = torch.cuda.Event(enable_timing=True)
++        ev0.record()
++        out = original(self, *args, **kwargs)
++        ev1.record()
++        self._zs_prof_events.append((ev0, ev1))
++        # >= rather than ==: once pending pairs are retained the counter no longer lands
++        # exactly on a multiple, and an equality test then never fires again.
++        if len(self._zs_prof_events) >= every:
++            _report(self)
++        return out
++
++    DStreamerSpeculator.propose = propose
++    DStreamerSpeculator.report_draft_cost = _report
++
++
++_install_dstreamer_draft_profiling()
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index e6e63e1..6af8960 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -196,6 +196,7 @@ from vllm.v1.sample.sampler import Sampler
+ from vllm.v1.spec_decode.custom_class_proposer import create_custom_proposer
+ from vllm.v1.spec_decode.dflash import DFlashProposer
+ from vllm.v1.spec_decode.draft_model import DraftModelProposer
++from vllm.v1.spec_decode.dstreamer import DStreamerProposer
+ from vllm.v1.spec_decode.eagle import EagleProposer
+ from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
+ from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
+@@ -635,6 +636,7 @@ class GPUModelRunner(
+                 | SuffixDecodingProposer
+                 | EagleProposer
+                 | DFlashProposer
++                | DStreamerProposer
+                 | DraftModelProposer
+                 | MedusaProposer
+                 | ExtractHiddenStatesProposer
+@@ -679,6 +681,8 @@ class GPUModelRunner(
+             elif self.speculative_config.use_dflash():
+                 self.drafter = DFlashProposer(self.vllm_config, self.device, self)
+                 self.use_aux_hidden_state_outputs = True
++            elif self.speculative_config.use_dstreamer():
++                self.drafter = DStreamerProposer(self.vllm_config, self.device, self)
+             elif self.speculative_config.method == "suffix":
+                 self.drafter = SuffixDecodingProposer(self.vllm_config)
+             elif self.speculative_config.use_eagle():
+@@ -2604,6 +2608,7 @@ class GPUModelRunner(
+                     (
+                         EagleProposer,
+                         DFlashProposer,
++                        DStreamerProposer,
+                         Gemma4Proposer,
+                         ExtractHiddenStatesProposer,
+                     ),
+@@ -4699,6 +4704,11 @@ class GPUModelRunner(
+             # TP/EP/DP collectives), independent of padded-batch timing.
+             drafter_runs_model_forward = (
+                 spec_config.use_eagle()
++                # dStreamer's adapter stack IS a GPU model forward, carrying the same
++                # collectives as any other drafter. Without it use_gpu_toks is
++                # False, and the bonus token in MASK slot 0 comes from the CPU
++                # bookkeeping path instead of the sampler's GPU tokens.
++                or spec_config.use_dstreamer()
+                 or spec_config.uses_draft_model()
+                 or spec_config.uses_extract_hidden_states()
+             )
+@@ -4713,6 +4723,7 @@ class GPUModelRunner(
+                     self.drafter,
+                     EagleProposer
+                     | DFlashProposer
++                    | DStreamerProposer
+                     | DraftModelProposer
+                     | ExtractHiddenStatesProposer
+                     | Gemma4Proposer,
+@@ -4809,6 +4820,7 @@ class GPUModelRunner(
+                     self.drafter,
+                     EagleProposer
+                     | DFlashProposer
++                    | DStreamerProposer
+                     | DraftModelProposer
+                     | ExtractHiddenStatesProposer
+                     | Gemma4Proposer,
+@@ -5213,11 +5225,16 @@ class GPUModelRunner(
+         elif (
+             spec_config.use_eagle()
+             or spec_config.use_dflash()
++            or spec_config.use_dstreamer()
+             or spec_config.uses_draft_model()
+         ):
+             assert isinstance(
+                 self.drafter,
+-                EagleProposer | DFlashProposer | DraftModelProposer | Gemma4Proposer,
++                EagleProposer
++                | DFlashProposer
++                | DStreamerProposer
++                | DraftModelProposer
++                | Gemma4Proposer,
+             )
+ 
+             if spec_config.disable_padded_drafter_batch:
+@@ -6223,6 +6240,7 @@ class GPUModelRunner(
+ 
+             if self.speculative_config and (
+                 self.speculative_config.use_eagle()
++                or self.speculative_config.use_dstreamer()
+                 or self.speculative_config.uses_draft_model()
+                 or self.speculative_config.uses_extract_hidden_states()
+             ):
+@@ -6230,6 +6248,7 @@ class GPUModelRunner(
+                     self.drafter,
+                     EagleProposer
+                     | DFlashProposer
++                    | DStreamerProposer
+                     | DraftModelProposer
+                     | ExtractHiddenStatesProposer
+                     | Gemma4Proposer,
+@@ -7227,11 +7246,16 @@ class GPUModelRunner(
+         # Initialize drafter attention backend
+         if self.speculative_config and (
+             self.speculative_config.use_eagle()
++            or self.speculative_config.use_dstreamer()
+             or self.speculative_config.uses_draft_model()
+         ):
+             assert isinstance(
+                 self.drafter,
+-                EagleProposer | DFlashProposer | DraftModelProposer | Gemma4Proposer,
++                EagleProposer
++                | DFlashProposer
++                | DStreamerProposer
++                | DraftModelProposer
++                | Gemma4Proposer,
+             )
+             self.drafter.initialize_attn_backend(kv_cache_config, kernel_block_sizes)
+ 
+@@ -7281,6 +7305,7 @@ class GPUModelRunner(
+         # Initialize drafter's cudagraph dispatcher if using spec decode.
+         if self.speculative_config and (
+             self.speculative_config.use_eagle()
++            or self.speculative_config.use_dstreamer()
+             or self.speculative_config.uses_draft_model()
+             or self.speculative_config.uses_extract_hidden_states()
+         ):
+@@ -7288,6 +7313,7 @@ class GPUModelRunner(
+                 self.drafter,
+                 EagleProposer
+                 | DFlashProposer
++                | DStreamerProposer
+                 | DraftModelProposer
+                 | ExtractHiddenStatesProposer
+                 | Gemma4Proposer,

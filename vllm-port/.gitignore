@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv*/
+*.pt
+*.safetensors
+.DS_Store
+# optional per-host exports, sourced by the run scripts
+.vllm_env.sh
+# a vLLM checkout cloned inside the port (apply.sh --clone vllm-port)
+/vllm-src/
+/vllm-src.*/
+# benchmark output (run_benchmark_suite.py default --outdir, sweeps, results JSON)
+/results/
+/dflash_block_sweep/
+/vllm_bench_results.json*

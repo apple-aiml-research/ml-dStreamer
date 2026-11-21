@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite both the software and the accompanying paper."
+title: "DStreamer: reference implementation of DStreamer and DStreamer++"
+abstract: >-
+  Reference implementation accompanying the paper "DStreamer: Acceptance-Aligned Diffusion
+  Streaming for High-Throughput Serving and Online RLVR". DStreamer is a lossless speculative
+  decoding framework with a single-pass diffusion-based in-model adapter that reuses the target
+  model's cached KV state and requires no separate draft KV cache. It warm-starts the adapter
+  with consistency distillation, then optimizes proposal paths with an acceptance-aligned
+  reinforcement-learning objective under autoregressive verification. DStreamer reaches up to
+  3.8x higher aggregate serving throughput than autoregressive decoding at matched per-request
+  rate, and DStreamer++ achieves 1.93-2.15x end-to-end RLVR speedup across Qwen3-4B, 8B, and
+  14B under synchronous 8xH100 training, while preserving final policy quality.
+authors:
+  - name: "Anonymous authors"
+repository-code: "https://github.com/apple-aiml-research/ml-dStreamer"
+# Apple Sample Code License -- not an SPDX-registered identifier, so recorded as a URL.
+license-url: "https://github.com/apple-aiml-research/ml-dStreamer/blob/main/LICENSE"
+keywords:
+  - reinforcement learning with verifiable rewards
+  - RLVR
+  - GRPO
+  - speculative decoding
+  - speculative streaming
+  - diffusion language models
+  - large language models
+  - inference acceleration
+preferred-citation:
+  type: unpublished
+  title: "DStreamer: Acceptance-Aligned Diffusion Streaming for High-Throughput Serving and Online RLVR"
+  year: 2026
+  notes: "Under review as a conference paper at ICLR 2027; submitted anonymously for double-blind review."
+  authors:
+    - name: "Anonymous authors"
