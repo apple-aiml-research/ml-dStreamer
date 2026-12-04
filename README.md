@@ -5,7 +5,7 @@ Copyright (C) 2026 Apple Inc. All Rights Reserved.
 
 # DStreamer
 
-<p align="center"><a href="https://apple-aiml-research.github.io/ml-dStreamer/"><b>Blog</b></a> · <a href="https://huggingface.co/apple/dStreamer"><b>Models</b></a> · <b>Paper</b> (coming soon)</p>
+<p align="center"><a href="https://apple-aiml-research.github.io/ml-dStreamer/"><b>Blog</b></a> · <a href="https://huggingface.co/apple/dStreamer"><b>Models</b></a> · <a href="https://arxiv.org/abs/2612.04814"><b>Paper</b></a></p>
 
 <p align="center"><b>DStreamer: Acceptance-Aligned Diffusion Streaming for High-Throughput Serving and Online RLVR</b></p>
 
@@ -146,7 +146,17 @@ python mlx_port/inference/benchmark_rnn_head.py --model Qwen/Qwen3-4B --ckpt-dir
 
 The `training/*` folders and `vllm-port/` have READMEs listing every option.
 
+## Citation
+
+```bibtex
+@article{bhendawade2026dstreamer,
+  title   = {DStreamer: Acceptance-Aligned Diffusion Streaming for High-Throughput Serving and Online RLVR},
+  author  = {Bhendawade, Nikhil and Bartels, Chris and Boominathan, Lokesh and Moosavi Dezfooli, Seyed Mohsen and Nabi, Moin and Belousova, Irina},
+  journal = {arXiv preprint arXiv:2612.04814},
+  year    = {2026}
+}
+```
+
 ## License
 
-See [LICENSE](LICENSE); third-party code is credited in [ACKNOWLEDGEMENTS](ACKNOWLEDGEMENTS). To cite,
-see [CITATION.cff](CITATION.cff).
+See [LICENSE](LICENSE); third-party code is credited in [ACKNOWLEDGEMENTS](ACKNOWLEDGEMENTS).
